@@ -96,6 +96,17 @@ class ShieldFilterNode(Node):
         # shield_multi 用：LSEスムースminの鋭さ beta と分散補正の精緻化フラグ
         self.declare_parameter("beta", 1.0)          # 大きいほど min に近い（鋭い）
         self.declare_parameter("use_refined", True)  # True=Thm5.2 / False=Prop5.1(保守的)
+        # --- sem4 用（第4回ゼミの補正項，shield ブランチ hw-seminar4 の shield.hw_filter）---
+        # correction: trace=C_tr / strict=min{C_w,C_tr} / wdd=C_w のみ / subg=C_n
+        self.declare_parameter("correction", "strict")
+        # 外乱の揺らぎ d - E[d] の各軸の上界 [m/s]（仮定．CVAE からは出ない）
+        self.declare_parameter("clip", 0.3)
+        self.declare_parameter("alpha_mode", "stepmax")   # step / stepmax
+        self.declare_parameter("slope_mode", "reach")     # now / reach / max
+        self.declare_parameter("delta_onesided", True)
+        # α の下限．機体の遅れ（Tello は時定数 0.7〜1 秒）より速く境界へ近づかないように
+        # 0.95〜0.98 を目安にする（Cohen–Molnar–Ames 2024 式77 の「追従が近づく速さより速い」）
+        self.declare_parameter("alpha_min", 0.1)
         # --- QP スラック変数（デッドロックでも入力を出す）---
         # CBF制約 a^T u >= b を a^T u >= b - s に緩め、コストへ w*s^2 を足す。
         # 硬い制約のままだと必要な |u| が u_max を超えた瞬間に clip で“黙って違反”し、
@@ -142,9 +153,9 @@ class ShieldFilterNode(Node):
 
         self._Obstacle = Obstacle
         self.mode = str(self.get_parameter("mode").value).lower()
-        if self.mode not in ("shield", "shield_multi", "nominal"):
+        if self.mode not in ("shield", "shield_multi", "sem4", "nominal"):
             raise ValueError(
-                f"mode は 'shield' / 'shield_multi' / 'nominal': {self.mode}")
+                f"mode は 'shield' / 'shield_multi' / 'sem4' / 'nominal': {self.mode}")
 
         # 障害物リスト構築。
         # obstacle_topic 指定時は mocap からの最初の受信まで「障害物なし」で開始する
@@ -177,7 +188,7 @@ class ShieldFilterNode(Node):
         self.slack_max = sm if sm >= 0.0 else float("inf")
         self._info = ""
 
-        if self.mode in ("shield", "shield_multi"):
+        if self.mode in ("shield", "shield_multi", "sem4"):
             # 学習済み CVAE を使う確率的バリア（S-DTCBF）。トラッキング補正(u-μ_d)あり。
             from shield.cvae import CVAE
             import torch
@@ -187,7 +198,32 @@ class ShieldFilterNode(Node):
             cvae.load_state_dict(torch.load(cvae_path, map_location="cpu"))
             cvae.eval()
             alpha_lbl = ("fixed %.2f" % fa) if fa >= 0 else "dynamic"
-            if self.mode == "shield_multi":
+            if self.mode == "sem4":
+                # 第4回ゼミの補正項（C_tr / C_w / C_n）・毎ステップの α・スラック付き QP
+                if self.wall_enable:
+                    raise ValueError(
+                        "sem4 では wall_enable=false にすること（barrier.py の補正項は "
+                        "e^{gamma R} を含み，半径 200 m の円の壁で補正項が発散する）")
+                from shield.hw_filter import Seminar4Filter
+                self.filter = Seminar4Filter(
+                    barrier, cvae,
+                    correction=str(self.get_parameter("correction").value),
+                    beta=float(self.get_parameter("beta").value),
+                    P=float(self.get_parameter("P").value),
+                    K=int(self.get_parameter("K").value),
+                    dt=self.dt, u_max=u_max,
+                    clip=float(self.get_parameter("clip").value),
+                    n_samples=int(self.get_parameter("n_samples").value),
+                    alpha_mode=str(self.get_parameter("alpha_mode").value),
+                    slope_mode=str(self.get_parameter("slope_mode").value),
+                    delta_onesided=bool(self.get_parameter("delta_onesided").value),
+                    alpha_min=float(self.get_parameter("alpha_min").value),
+                    fixed_alpha=(fa if fa >= 0.0 else None),
+                )
+                self._info = (f"Seminar4({self.filter.correction}) alpha={alpha_lbl} "
+                              f"P={self.filter.P} K={self.filter.K} clip={self.filter.clip} "
+                              f"beta={self.filter.beta} alpha_min={self.filter.alpha_min}")
+            elif self.mode == "shield_multi":
                 # 全障害物を同時に考慮（h_hat_multi）。最近傍だけでなく挟まれも守る。
                 self.filter = SHIELDMultiFilter(
                     barrier=barrier, cvae=cvae,
@@ -268,7 +304,8 @@ class ShieldFilterNode(Node):
         self._t0 = time.perf_counter()
         self._rec = {k: [] for k in
                      ("t", "px", "py", "yaw", "unom", "usafe", "h", "sdf", "alpha",
-                      "slack")}
+                      "slack", "mu_d", "Sigma_d", "h_lse", "cbf_a", "cbf_b", "violated",
+                      "B", "alpha_status", "proxy_ok")}
         self._slack_steps = 0      # スラックが効いた（s>0）ステップ数
         self._slack_peak = 0.0     # そのピーク[m/s]
 
@@ -452,7 +489,7 @@ class ShieldFilterNode(Node):
         # mocap 由来の障害物 + 会場境界の壁。壁は wall_enable=false なら空リスト。
         obs_all = self._all_obstacles()
 
-        if self.mode in ("shield", "shield_multi"):
+        if self.mode in ("shield", "shield_multi", "sem4"):
             # CVAE 文脈（直近 context_len の (x, u_nom_world)）を渡す。トラッキング補正あり。
             ctx_xs = np.array(self.ctx_x, dtype=np.float32)
             ctx_us = np.array(self.ctx_u, dtype=np.float32)
@@ -514,6 +551,20 @@ class ShieldFilterNode(Node):
             r["h"].append(h); r["sdf"].append(sdf)
             r["alpha"].append(float(getattr(self.filter, "_alpha", np.nan)))
             r["slack"].append(slack)
+            if self.mode == "sem4":
+                # 1ステップの条件・外乱の仮定をオフラインで確かめるための記録
+                L = self.filter.last
+                nan2 = np.full(2, np.nan)
+                r["alpha"][-1] = float(L.get("alpha", np.nan))
+                r["mu_d"].append(np.asarray(L.get("mu_d", nan2), float))
+                r["Sigma_d"].append(np.asarray(L.get("Sigma_d", np.full((2, 2), np.nan)), float))
+                r["h_lse"].append(float(L.get("h", np.nan)))
+                r["cbf_a"].append(np.asarray(L.get("a", nan2), float))
+                r["cbf_b"].append(float(L.get("b", np.nan)))
+                r["violated"].append(bool(L.get("violated", False)))
+                r["B"].append(float(L.get("B", np.nan)))
+                r["alpha_status"].append(str(L.get("alpha_status", "")))
+                r["proxy_ok"].append(bool(L.get("proxy_ok", True)))
 
     def _barrier_state(self, pos):
         """最近傍障害物について h_smooth と sdf を返す（記録・可視化用。壁も含む）。"""
@@ -543,8 +594,23 @@ class ShieldFilterNode(Node):
         tag = "" if node_name in ("shield_filter_node", "") else f"_{node_name}"
         out = os.path.join(out_dir, f"{now.strftime('%H%M%S')}{tag}_{self.mode}.npz")
         r = self._rec
+        extra = {}
+        if self.mode == "sem4":
+            f = self.filter
+            extra = dict(
+                mu_d=np.array(r["mu_d"]), Sigma_d=np.array(r["Sigma_d"]),
+                h_lse=np.array(r["h_lse"]), cbf_a=np.array(r["cbf_a"]),
+                cbf_b=np.array(r["cbf_b"]), violated=np.array(r["violated"]),
+                B=np.array(r["B"]), alpha_status=np.array(r["alpha_status"]),
+                proxy_ok=np.array(r["proxy_ok"]),
+                correction=f.correction, P=f.P, K=f.K, clip=f.clip, beta=f.beta,
+                lam=f.barrier.lam, gamma=f.barrier.gamma, dt=f.dt, u_max=f.u_max,
+                alpha_mode=f.alpha_mode, slope_mode=f.slope_mode,
+                delta_onesided=f.delta_onesided, alpha_min=f.alpha_min,
+            )
         np.savez(
             out,
+            **extra,
             t=np.array(r["t"]),
             x=np.column_stack([r["px"], r["py"]]),
             yaw=np.array(r["yaw"]),

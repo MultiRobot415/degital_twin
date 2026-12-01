@@ -29,7 +29,10 @@ bringup_real.launch.py（インフラ：mocap/pose_bridge/tello_driver/RViz）�
     ros2 launch drone_control shield.launch.py mode:=nominal
 
 引数:
-    mode:=shield|nominal      shield=CVAE確率バリア / nominal=素のCBF（既定 shield）
+    mode:=shield|shield_multi|sem4|nominal
+                              shield=CVAE確率バリア / sem4=第4回ゼミの補正項 / nominal=素のCBF
+    # 第4回ゼミの補正項（shield のブランチ hw-seminar4 を shield_path に）:
+    ros2 launch drone_control shield.launch.py mode:=sem4 correction:=strict fixed_alpha:=-1         P:=0.05 clip:=0.3 shield_path:=$HOME/shield_hw/shield_reproduction         obstacle_ids:="[2]" obstacle_radii:="[0.15]"
     obstacle_ids:="[2]"       障害物にする Motive Streaming ID のリスト
     obstacle_radii:="[0.15]"  各IDの物理半径[m]（obstacle_ids と同じ長さ）
     convert_y_up:=true        bringup と必ず一致させる（研究室設定は true）
@@ -77,6 +80,15 @@ def generate_launch_description():
             "-p", ["u_max:=", u_max],
             "-p", ["beta:=", LaunchConfiguration("beta")],
             "-p", ["use_refined:=", LaunchConfiguration("use_refined")],
+            "-p", ["shield_path:=", LaunchConfiguration("shield_path")],
+            "-p", ["P:=", LaunchConfiguration("P")],
+            "-p", ["K:=", LaunchConfiguration("K")],
+            "-p", ["lam:=", LaunchConfiguration("lam")],
+            "-p", ["gamma:=", LaunchConfiguration("gamma")],
+            "-p", ["fixed_alpha:=", LaunchConfiguration("fixed_alpha")],
+            "-p", ["correction:=", LaunchConfiguration("correction")],
+            "-p", ["clip:=", LaunchConfiguration("clip")],
+            "-p", ["alpha_min:=", LaunchConfiguration("alpha_min")],
         ],
         output="screen",
     )
@@ -91,6 +103,17 @@ def generate_launch_description():
         DeclareLaunchArgument("beta", default_value="1.0"),          # shield_multi 用
         DeclareLaunchArgument("use_refined", default_value="true"),  # shield_multi 用
         DeclareLaunchArgument("python_bin", default_value=default_python),
+        # 以下はノードの既定値と同じ。sem4（第4回ゼミの補正項）で使う
+        DeclareLaunchArgument("shield_path", default_value=os.path.expanduser(
+            "~/202605_SHIELD/shield_reproduction")),
+        DeclareLaunchArgument("P", default_value="0.05"),
+        DeclareLaunchArgument("K", default_value="10"),
+        DeclareLaunchArgument("lam", default_value="10.0"),
+        DeclareLaunchArgument("gamma", default_value="0.1"),
+        DeclareLaunchArgument("fixed_alpha", default_value="0.9"),   # sem4 では -1（動的 α）
+        DeclareLaunchArgument("correction", default_value="strict"),  # trace/strict/wdd/subg
+        DeclareLaunchArgument("clip", default_value="0.3"),           # 揺らぎの各軸の上界 [m/s]
+        DeclareLaunchArgument("alpha_min", default_value="0.1"),      # sem4：α の下限（0.98 を推奨）
 
         obstacle_bridge,
         shield_filter,
