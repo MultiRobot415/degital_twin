@@ -549,7 +549,8 @@ class ShieldFilterNode(Node):
             r["unom"].append(u_nom_world.copy())
             r["usafe"].append(np.array(u_safe_world, dtype=float))
             r["h"].append(h); r["sdf"].append(sdf)
-            r["alpha"].append(float(getattr(self.filter, "_alpha", np.nan)))
+            a_attr = getattr(self.filter, "_alpha", np.nan)   # sem4 では _alpha はメソッド
+            r["alpha"].append(float(a_attr) if isinstance(a_attr, (int, float)) else np.nan)
             r["slack"].append(slack)
             if self.mode == "sem4":
                 # 1ステップの条件・外乱の仮定をオフラインで確かめるための記録
