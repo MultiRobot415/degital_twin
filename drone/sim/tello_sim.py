@@ -34,6 +34,14 @@ from isaacsim import SimulationApp
 
 parser = argparse.ArgumentParser(description="Tello digital-twin simulator (Isaac Sim)")
 parser.add_argument("--headless", action="store_true", help="GUIを出さない")
+# --- 機体の速度応答のモデル（2026-12-02 追加．既定は従来どおり SMOOTH の追従）---
+parser.add_argument("--dyn-preset", default="",
+                    help="tello_dynamics.yaml のプリセット名（空なら従来の SMOOTH 追従）")
+parser.add_argument("--dyn-file", default="",
+                    help="プリセットを読む yaml（既定は同じフォルダの tello_dynamics.yaml）")
+parser.add_argument("--realtime", action="store_true",
+                    help="シミュレーション時間を実時間に合わせる（ROS のノードは実時間で動くため）")
+parser.add_argument("--seed", type=int, default=0, help="速度ノイズの乱数の種")
 args_cli = parser.parse_args()
 
 simulation_app = SimulationApp({"headless": args_cli.headless})
@@ -43,6 +51,8 @@ simulation_app = SimulationApp({"headless": args_cli.headless})
 # =============================================================================
 import math
 import os
+import time
+from collections import deque
 
 import numpy as np
 
@@ -75,6 +85,54 @@ MAX_WZ = 3.0
 SMOOTH = 0.1
 X_LIM, Y_LIM = 1.4, 1.9
 Z_MIN, Z_MAX = 0.1, 2.0
+
+
+class VelocityModel:
+    """指令速度（世界座標の xy）→ 実際の速度．軸ごとに むだ時間 → 一次遅れ → ノイズ。
+
+      u_d(t) = u(t - dead)                      （むだ時間：指令のバッファ）
+      v+ = a v + (1 - a) g u_d,  a = exp(-dt/tau)   （tau は加速時，減速時は tau_dec）
+      v+ += N(0, noise^2)  （1 物理ステップごと，[m/s]）
+    「減速」は |目標 g u_d| < |v|（速度の大きさを下げる向き）のとき。
+    """
+
+    def __init__(self, p: dict, dt: float, seed: int = 0):
+        self.dt = float(dt)
+        self.tau = np.array([float(p["tau"][0]), float(p["tau"][1])])
+        td = p.get("tau_dec") or p["tau"]
+        self.tau_dec = np.array([float(td[0]), float(td[1])])
+        self.gain = np.array([float(g) for g in p.get("gain", [1.0, 1.0])])
+        self.noise = float(p.get("noise", 0.0))
+        n_dead = int(round(float(p.get("dead_time", 0.0)) / self.dt))
+        self.buf = deque([np.zeros(2)] * (n_dead + 1), maxlen=n_dead + 1)
+        self.v = np.zeros(2)
+        self.rng = np.random.default_rng(seed)
+        print(f"[INFO] velocity model: tau={self.tau} tau_dec={self.tau_dec} gain={self.gain} "
+              f"dead={n_dead} steps (dt={self.dt:.4f}) noise={self.noise}")
+
+    def step(self, u_world_xy: np.ndarray) -> np.ndarray:
+        self.buf.append(np.asarray(u_world_xy, float).copy())
+        target = self.gain * self.buf[0]
+        dec = np.abs(target) < np.abs(self.v)
+        tau = np.where(dec, self.tau_dec, self.tau)
+        a = np.exp(-self.dt / tau)
+        self.v = a * self.v + (1.0 - a) * target
+        if self.noise > 0.0:
+            self.v = self.v + self.rng.normal(0.0, self.noise, 2)
+        return self.v.copy()
+
+
+def load_dyn_preset(name: str, path: str) -> dict:
+    import yaml
+    path = path or os.path.join(THIS_DIR, "tello_dynamics.yaml")
+    with open(path, encoding="utf-8") as fh:
+        presets = yaml.safe_load(fh)
+    if name not in presets:
+        raise KeyError(f"プリセット {name} が {path} に無い（あるのは {list(presets)}）")
+    p = presets[name]
+    if p is None or p.get("tau") is None:
+        raise ValueError(f"プリセット {name} の値がまだ入っていない（{path}）")
+    return p
 
 
 def yaw_from_quat(w, x, y, z) -> float:
@@ -165,6 +223,12 @@ def main():
     print("[INFO] ready (rigid body, gravity OFF, velocity-controlled).")
 
     vel = np.zeros(3)  # なめらか追従用の現在速度（機体座標）
+    dt_phys = float(world.get_physics_dt())
+    vmodel = (VelocityModel(load_dyn_preset(args_cli.dyn_preset, args_cli.dyn_file),
+                            dt_phys, seed=args_cli.seed)
+              if args_cli.dyn_preset else None)
+    t_wall0 = time.perf_counter()
+    n_step = 0
 
     while simulation_app.is_running():
         # 0) 物理が今いる場所・向きを読む（速度の向き計算と publish に使う）
@@ -177,12 +241,20 @@ def main():
         cmd_v_body = np.array([n[0] * MAX_VXY, n[1] * MAX_VXY, n[2] * MAX_VZ])
         wz = n[3] * MAX_WZ
 
-        # 2) なめらかに追従（実機の慣性っぽさ）
-        vel += (cmd_v_body - vel) * SMOOTH
-
-        # 3) 機体座標 → 世界座標（現在のヨーで回す）
         c, s = math.cos(yaw), math.sin(yaw)
-        world_v = np.array([c * vel[0] - s * vel[1], s * vel[0] + c * vel[1], vel[2]])
+        if vmodel is None:
+            # 2) なめらかに追従（実機の慣性っぽさ）
+            vel += (cmd_v_body - vel) * SMOOTH
+
+            # 3) 機体座標 → 世界座標（現在のヨーで回す）
+            world_v = np.array([c * vel[0] - s * vel[1], s * vel[0] + c * vel[1], vel[2]])
+        else:
+            # 2') 指令を世界座標に回してから，同定したモデル（むだ時間・一次遅れ）を通す
+            u_w = np.array([c * cmd_v_body[0] - s * cmd_v_body[1],
+                            s * cmd_v_body[0] + c * cmd_v_body[1]])
+            vxy = vmodel.step(u_w)
+            vel[2] += (cmd_v_body[2] - vel[2]) * SMOOTH
+            world_v = np.array([vxy[0], vxy[1], vel[2]])
 
         # 4) アリーナ外へ出ようとする速度成分は止める（壁/ネットの当たり判定はまだ無いので）
         if (pos[0] >= X_LIM and world_v[0] > 0) or (pos[0] <= -X_LIM and world_v[0] < 0):
@@ -200,6 +272,11 @@ def main():
         node.publish_pose(pos, quat)
 
         world.step(render=True)
+        n_step += 1
+        if args_cli.realtime:
+            lag = n_step * dt_phys - (time.perf_counter() - t_wall0)
+            if lag > 0:
+                time.sleep(lag)
 
     node.destroy_node()
     rclpy.shutdown()
