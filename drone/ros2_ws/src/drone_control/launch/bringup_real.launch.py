@@ -135,6 +135,14 @@ def generate_launch_description():
             }],
         ),
 
+        # 接続の合図（CONNECTED - Ready to fly!）と電池・温度の監視．映像なしでもつながったと分かる
+        Node(
+            package="drone_control",
+            executable="link_monitor",
+            name="link_monitor",
+            output="screen",
+        ),
+
         # RViz（pose/TF 可視化・2D Goal Pose）
         Node(
             package="rviz2",

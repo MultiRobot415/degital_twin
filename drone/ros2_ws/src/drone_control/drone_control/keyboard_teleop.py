@@ -55,7 +55,11 @@ KEY_DIR = {
     "q": (3, 1), "e": (3, -1),
 }
 
-HELP = __doc__
+KEYS = """
+  W/S  forward/back     A/D  left/right
+  R/F  up/down          Q/E  turn left/right
+  T  takeoff   L  land   Space  stop   Ctrl-C  quit
+"""
 PUBLISH_PERIOD = 0.05  # 秒。保持している速度をこの間隔で流し続ける（20Hz）
 ACTION_SERVICE = "/tello_action"
 
@@ -77,10 +81,8 @@ class KeyboardTeleop(Node):
         if _HAS_TELLO_ACTION:
             self.action_client = self.create_client(TelloAction, ACTION_SERVICE)
 
-        self.get_logger().info(
-            f"keyboard teleop (加算式) step={self.step} "
-            f"離着陸={'有効' if self.action_client else '無効(tello_msgs無し)'}"
-        )
+        if self.action_client is None:
+            self.get_logger().warn("takeoff/land disabled (no tello_msgs)")
 
     def add(self, idx, sign):
         self.cmd[idx] = clamp(self.cmd[idx] + sign * self.step, -1.0, 1.0)
@@ -93,23 +95,21 @@ class KeyboardTeleop(Node):
     def log_cmd(self):
         c = self.cmd
         self.get_logger().info(
-            f"cmd: 前後={c[0]:+.2f} 左右={c[1]:+.2f} 上下={c[2]:+.2f} 旋回={c[3]:+.2f}"
+            f"fwd {c[0]:+.2f}  left {c[1]:+.2f}  up {c[2]:+.2f}  turn {c[3]:+.2f}"
         )
 
     def send_action(self, cmd: str):
         """/tello_action に takeoff/land 等を送る（非同期・/cmd_vel とは別系統）。"""
         if self.action_client is None:
-            self.get_logger().warn(f"'{cmd}' は無効：tello_msgs が無い（Sim では離着陸不可）")
+            self.get_logger().warn(f"{cmd}: not available (no tello_msgs)")
             return
         if not self.action_client.service_is_ready():
-            self.get_logger().warn(
-                f"'{cmd}' を送れない：{ACTION_SERVICE} が見つからない。tello_driver は起動してる？"
-            )
+            self.get_logger().warn(f"{cmd}: {ACTION_SERVICE} not found (is tello_driver up?)")
             return
         req = TelloAction.Request()
         req.cmd = cmd
         self.action_client.call_async(req)  # 応答は待たない（ループを止めない）
-        self.get_logger().info(f"→ {cmd} を送信")
+        self.get_logger().info(f"{cmd} sent")
 
     def publish(self):
         msg = Twist()
@@ -132,7 +132,7 @@ def get_key(timeout: float) -> str:
 def main():
     rclpy.init()
     node = KeyboardTeleop()
-    print(HELP)
+    print(KEYS)
     try:
         while rclpy.ok():
             key = get_key(timeout=PUBLISH_PERIOD).lower()
