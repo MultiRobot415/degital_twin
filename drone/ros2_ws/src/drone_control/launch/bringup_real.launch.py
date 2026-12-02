@@ -25,6 +25,8 @@
 
 引数:
     drone_ip:=192.168.11.51   実機Telloの(stationモード時の)IP
+    enable_video:=false       カメラ映像を受けるか（既定 false：streamon を送らず，映像の UDP と
+                              h264 デコードのエラーをなくして Wi-Fi をコマンドと状態だけに使う）
     rigid_body_id:=1          Motive の Streaming ID（pose_bridge が選ぶ剛体）
     convert_y_up:=true        true=Motive側がY-up配信(この研究室の設定)→Z-up変換 / false=素通し
     config_file:=<path>       mocap driver の params.yaml を差し替え
@@ -59,6 +61,7 @@ def generate_launch_description():
 
     use_rviz = LaunchConfiguration("use_rviz")
     drone_ip = LaunchConfiguration("drone_ip")
+    enable_video = LaunchConfiguration("enable_video")
     rigid_body_id = LaunchConfiguration("rigid_body_id")
     convert_y_up = LaunchConfiguration("convert_y_up")
     config_file = LaunchConfiguration("config_file")
@@ -98,6 +101,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("use_rviz", default_value="true"),
         DeclareLaunchArgument("drone_ip", default_value="192.168.11.51"),
+        DeclareLaunchArgument("enable_video", default_value="false"),
         DeclareLaunchArgument("rigid_body_id", default_value="1"),
         DeclareLaunchArgument("convert_y_up", default_value="true"),
         DeclareLaunchArgument("config_file", default_value=default_mocap_params),
@@ -127,6 +131,7 @@ def generate_launch_description():
             output="screen",
             parameters=[{
                 "drone_ip": ParameterValue(drone_ip, value_type=str),
+                "enable_video": ParameterValue(enable_video, value_type=bool),
             }],
         ),
 
