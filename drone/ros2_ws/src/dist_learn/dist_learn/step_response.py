@@ -188,6 +188,9 @@ class StepResponse(Node):
             self.get_logger().warn("teleop の前後・左右・旋回が 0 でない．Space を押してから")
             return
         self.center, self.yaw0 = st[0].copy(), st[1]
+        self.t_start = datetime.now()
+        if hasattr(self, "_t_autosave"):
+            del self._t_autosave
         self.seg, self.t_seg = 0, time.perf_counter()
         self.rec = {k: [] for k in ("t", "t_pub", "seg", "kind", "cmd", "x", "yaw", "v_est")}
         with self.lock:
@@ -205,13 +208,20 @@ class StepResponse(Node):
         if not self.running:
             return
         self.running = False
-        self.pub.publish(Twist())
+        # 先に保存する（Ctrl-C で ROS が先に止まると publish が例外になり，保存まで届かないため）
+        try:
+            self.save(why)
+        except Exception as e:      # noqa: BLE001
+            print(f"save failed: {e}", flush=True)
+        try:
+            self.pub.publish(Twist())
+        except Exception:           # noqa: BLE001
+            pass
         # 中断（フェンス・手動）のときは，指令 0 で流れていかないよう中央へ能動的に戻して止める
         # （teleop を触るか pose が途切れたらすぐやめる）．完了・終了のときはしない．
         if why in ("フェンスの外", "手動で中断"):
             self.brake_until = time.perf_counter() + self.a.brake_time
-        self.get_logger().info(f"計測終了（{why}）")
-        self.save(why)
+        print(f"計測終了（{why}）", flush=True)
 
     def _seg_done(self, now, x, v):
         kind, ax, sg, A, T, _, off = self.program[self.seg]
@@ -281,17 +291,25 @@ class StepResponse(Node):
         self.pub.publish(out)
         t_pub = time.perf_counter() - self._t0
         r = self.rec
+        if now - getattr(self, "_t_autosave", now) >= self.a.autosave:
+            try:
+                self.save("途中保存", partial=True)
+            except Exception as e:  # noqa: BLE001
+                print(f"autosave failed: {e}", flush=True)
+            self._t_autosave = now
+        elif not hasattr(self, "_t_autosave"):
+            self._t_autosave = now
         r["t"].append(now - self._t0); r["t_pub"].append(t_pub)
         r["seg"].append(self.seg); r["kind"].append(kind)
         r["cmd"].append([out.linear.x, out.linear.y, out.linear.z, out.angular.z])
         r["x"].append(x); r["yaw"].append(yaw); r["v_est"].append(v)
 
-    def save(self, why):
-        now = datetime.now()
-        d = os.path.join(self.a.log_root, "step_response", now.strftime("%Y-%m-%d"))
+    def save(self, why, partial=False):
+        """計測の開始時刻の名前で保存する（途中保存も同じファイルに上書き．最後の保存で完成）．"""
+        d = os.path.join(self.a.log_root, "step_response", self.t_start.strftime("%Y-%m-%d"))
         os.makedirs(d, exist_ok=True)
         tag = ("_" + self.a.label) if self.a.label else ""
-        path = os.path.join(d, now.strftime("%H%M%S") + tag + ".npz")
+        path = os.path.join(d, self.t_start.strftime("%H%M%S") + tag + ".npz")
         with self.lock:
             P = np.array(self.poses[max(self.pose_mark - 240, 0):])
         np.savez(path, pose_t=P[:, 0], pose=P[:, 1:],
@@ -300,8 +318,9 @@ class StepResponse(Node):
                  yaw0=self.yaw0, dt=self.dt, max_vxy=self.a.max_vxy, end_reason=why,
                  label=self.a.label, params=str(vars(self.a)))
         rate = (len(P) - 1) / max(P[-1, 0] - P[0, 0], 1e-9) if len(P) > 1 else 0
-        self.get_logger().info(f"記録保存: {path}（制御 {len(self.rec['t'])} 回, "
-                               f"mocap {len(P)} フレーム ≈ {rate:.0f} Hz）")
+        if not partial:
+            print(f"記録保存: {path}（制御 {len(self.rec['t'])} 回, mocap {len(P)} フレーム 約 {rate:.0f} Hz）",
+                  flush=True)
 
 
 def main():
@@ -344,6 +363,7 @@ def main():
     ap.add_argument("--window", type=float, default=0.05)
     ap.add_argument("--fence", type=float, default=0.85, help="中央からこれ以上離れたら中断 [m]")
     ap.add_argument("--label", default="")
+    ap.add_argument("--autosave", type=float, default=30.0, help="計測中に途中保存する間隔 [s]")
     ap.add_argument("--log-root", default=os.path.expanduser("~/research/drone/ros2_ws/log"))
     args, ros_args = ap.parse_known_args()
     rclpy.init(args=[sys.argv[0]] + ros_args)
