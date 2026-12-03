@@ -49,12 +49,14 @@ parser.add_argument("--dyn-model", default="", choices=["", "tello_arx"],
 parser.add_argument("--arx-file", default="", help="同定の結果（既定は同じフォルダの tello_arx_20261202.json）")
 parser.add_argument("--no-arrows", action="store_true",
                     help="速度の矢印を出さない（既定は出す：緑 = 参照速度（指令），青 = 実際の速度）")
-parser.add_argument("--arrow-scale", type=float, default=3.0, help="矢印の長さ [m per (m/s)]")
+parser.add_argument("--arrow-scale", type=float, default=4.0, help="矢印の長さ [m per (m/s)]")
 parser.add_argument("--record", default="", help="録画の出力（例 ~/iseita_twin/videos/run.mp4）．空なら録らない")
 parser.add_argument("--record-seconds", type=float, default=15.0,
                     help="録画の長さ [s]（水平の指令が初めて 0 でなくなった時刻から）")
 parser.add_argument("--record-fps", type=float, default=20.0)
 parser.add_argument("--record-res", type=int, nargs=2, default=[1280, 720])
+parser.add_argument("--record-cam", type=float, nargs=6, default=[0.0, -0.01, 4.5, 0.0, 0.0, 1.0],
+                    help="録画カメラの位置 x y z と注視点 x y z（既定は真上から見下ろす）")
 args_cli = parser.parse_args()
 
 simulation_app = SimulationApp({"headless": args_cli.headless})
@@ -152,7 +154,7 @@ def load_dyn_preset(name: str, path: str) -> dict:
 class Arrow:
     """水平の速度ベクトルを表す矢印（USD の円柱＋円錐．どのカメラにも映る）．"""
 
-    def __init__(self, stage, path, color, radius=0.012):
+    def __init__(self, stage, path, color, radius=0.02):
         self.shaft = UsdGeom.Cylinder.Define(stage, path + "/shaft")
         self.shaft.CreateRadiusAttr(radius)
         self.shaft.CreateHeightAttr(1.0)
@@ -299,7 +301,7 @@ def main():
     if args_cli.record:
         from isaacsim.sensors.camera import Camera
         from isaacsim.core.utils.rotations import euler_angles_to_quat
-        cam_pos, tgt = np.array([0.0, -2.4, 2.9]), np.array([0.0, 0.0, 1.0])
+        cam_pos, tgt = np.array(args_cli.record_cam[:3]), np.array(args_cli.record_cam[3:])
         f = (tgt - cam_pos) / np.linalg.norm(tgt - cam_pos)
         q = euler_angles_to_quat(np.array([0.0, -math.asin(f[2]), math.atan2(f[1], f[0])]))
         cam = Camera(prim_path="/World/RecCam", position=cam_pos, orientation=q,
