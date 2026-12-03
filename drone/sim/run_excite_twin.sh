@@ -20,11 +20,11 @@ source /opt/ros/humble/setup.bash
 
 (
   source "$HOME/env_isaaclab/bin/activate"
-  python -u "$HOME/research/drone/sim/tello_sim.py" --headless --realtime --dyn-model tello_arx \
+  exec python -u "$HOME/research/drone/sim/tello_sim.py" --headless --realtime --dyn-model tello_arx \
       --record "$OUT" --record-seconds "$SEC"
 ) > "$HOME/iseita_twin/logs/${STAMP}_sim_${LABEL}.log" 2>&1 &
 SIM=$!
-trap 'kill $SIM 2>/dev/null' EXIT
+trap 'kill -INT $SIM 2>/dev/null; sleep 5; kill -9 $SIM 2>/dev/null' EXIT   # exec なので $SIM は Isaac Sim 本体
 
 source "$HOME/research/drone/ros2_ws/install/setup.bash"
 echo "waiting for /tello/pose from Isaac Sim ..."
