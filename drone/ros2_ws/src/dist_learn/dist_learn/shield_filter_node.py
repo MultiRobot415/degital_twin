@@ -109,6 +109,9 @@ class ShieldFilterNode(Node):
         self.declare_parameter("correction", "strict")
         # 外乱の揺らぎ d - E[d] の各軸の上界 [m/s]（仮定．CVAE からは出ない）
         self.declare_parameter("clip", 0.3)
+        # 2026-12-03：位置の外乱の CVAE（cvae_path に .json があり kind = relative_position_cvae）のとき，
+        # ||d - E d|| の位置での上界 [m]．必須（負なら未設定でエラー）
+        self.declare_parameter("dbar", -1.0)
         self.declare_parameter("alpha_mode", "stepmax")   # step / stepmax
         self.declare_parameter("slope_mode", "reach")     # now / reach / max
         self.declare_parameter("delta_onesided", True)
@@ -202,11 +205,21 @@ class ShieldFilterNode(Node):
             # 学習済み CVAE を使う確率的バリア（S-DTCBF）。トラッキング補正(u-μ_d)あり。
             from shield.cvae import CVAE
             import torch
-            cvae = CVAE(d_dim=2, state_dim=2, action_dim=2,
-                        context_len=self.context_len, latent_dim=3, hidden=64)
             cvae_path = self.get_parameter("cvae_path").value
-            cvae.load_state_dict(torch.load(cvae_path, map_location="cpu"))
-            cvae.eval()
+            base = cvae_path[:-4] if cvae_path.endswith(".pth") else cvae_path
+            if os.path.exists(base + ".json"):
+                # 相対位置の窓・位置の外乱の CVAE（2026-12-03．論文の x_{k+1} = x_k + dt u_k + d_k）
+                from shield.cvae_relative import RelativeCVAE
+                cvae = RelativeCVAE(base)
+                if cvae.L != self.context_len:
+                    raise ValueError(f"context_len={self.context_len} だが CVAE は L={cvae.L}")
+                if not self.ctx_cur:
+                    raise ValueError("相対位置の CVAE は ctx_include_current:=true（いまの位置と入力を含む窓）で学習してある")
+            else:
+                cvae = CVAE(d_dim=2, state_dim=2, action_dim=2,
+                            context_len=self.context_len, latent_dim=3, hidden=64)
+                cvae.load_state_dict(torch.load(cvae_path, map_location="cpu"))
+                cvae.eval()
             alpha_lbl = ("fixed %.2f" % fa) if fa >= 0 else "dynamic"
             if self.mode == "sem4":
                 # 第4回ゼミの補正項（C_tr / C_w / C_n）・毎ステップの α・スラック付き QP
@@ -229,9 +242,12 @@ class ShieldFilterNode(Node):
                     delta_onesided=bool(self.get_parameter("delta_onesided").value),
                     alpha_min=float(self.get_parameter("alpha_min").value),
                     fixed_alpha=(fa if fa >= 0.0 else None),
+                    dbar=(float(self.get_parameter("dbar").value)
+                          if float(self.get_parameter("dbar").value) >= 0.0 else None),
                 )
                 self._info = (f"Seminar4({self.filter.correction}) alpha={alpha_lbl} "
-                              f"P={self.filter.P} K={self.filter.K} clip={self.filter.clip} "
+                              f"P={self.filter.P} K={self.filter.K} dbar={self.filter.dbar:.4f} m "
+                              f"(units {'position' if self.filter.position_cvae else 'velocity'}) "
                               f"beta={self.filter.beta} alpha_min={self.filter.alpha_min}")
             elif self.mode == "shield_multi":
                 # 全障害物を同時に考慮（h_hat_multi）。最近傍だけでなく挟まれも守る。
@@ -697,6 +713,7 @@ class ShieldFilterNode(Node):
                 n_samples=f.n_samples,
                 fixed_alpha=(np.nan if f.fixed_alpha is None else float(f.fixed_alpha)),
                 correction=f.correction, P=f.P, K=f.K, clip=f.clip, beta=f.beta,
+                dbar=f.dbar, disturbance_units=("position" if f.position_cvae else "velocity"),
                 lam=f.barrier.lam, gamma=f.barrier.gamma, dt=f.dt, u_max=f.u_max,
                 alpha_mode=f.alpha_mode, slope_mode=f.slope_mode,
                 delta_onesided=f.delta_onesided, alpha_min=f.alpha_min,
