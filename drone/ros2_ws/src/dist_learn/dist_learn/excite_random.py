@@ -350,8 +350,8 @@ def build_parser():
     ap.add_argument("--recenter-max", type=float, default=8.0,
                     help="戻す動作の目安の長さ [s]．過ぎたら，--recenter-resume-box の中にいれば戻りきらなくても再開")
     ap.add_argument("--recenter-resume-box", type=float, default=0.45, help="[m]（各軸）")
-    ap.add_argument("--recenter-cmd-max", type=float, default=0.25,
-                    help="戻す動作のスティックの上限（列の上限より大きく：一定の流れに勝つため）")
+    ap.add_argument("--recenter-cmd-max", type=float, default=0.15,
+                    help="戻す動作のスティックの上限（既定は列の上限と同じ 0.15．学習データの範囲 |u| <= 0.15 を超えないため）")
     ap.add_argument("--ki-hold", type=float, default=0.6, help="戻す動作の積分ゲイン")
     ap.add_argument("--max-vxy", type=float, default=1.0)
     ap.add_argument("--kp-hold", type=float, default=0.8)
