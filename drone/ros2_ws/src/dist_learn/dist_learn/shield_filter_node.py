@@ -294,7 +294,7 @@ class ShieldFilterNode(Node):
                 dt=self.dt, u_max=u_max,
                 # hw-seminar4 の NominalDTCBF はスラックの引数を持たないので，使うときだけ渡す
                 **({"slack_weight": self.slack_weight, "slack_max": self.slack_max}
-                   if self.slack_weight > 0 else {}),
+                   if (self.slack_weight or 0) > 0 else {}),
             )
             self._info = f"NominalCBF(d=0) alpha={(fa if fa >= 0 else 0.9):.2f}"
 
