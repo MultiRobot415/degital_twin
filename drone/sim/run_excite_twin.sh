@@ -20,7 +20,7 @@ source /opt/ros/humble/setup.bash
 
 (
   source "$HOME/env_isaaclab/bin/activate"
-  python "$HOME/research/drone/sim/tello_sim.py" --headless --realtime --dyn-model tello_arx \
+  python -u "$HOME/research/drone/sim/tello_sim.py" --headless --realtime --dyn-model tello_arx \
       --record "$OUT" --record-seconds "$SEC"
 ) > "$HOME/iseita_twin/logs/${STAMP}_sim_${LABEL}.log" 2>&1 &
 SIM=$!
