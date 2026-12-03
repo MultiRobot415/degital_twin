@@ -1,6 +1,19 @@
 # Copyright (c) 2026
 # SPDX-License-Identifier: BSD-3-Clause
-"""速度指令（rc のスティック）のステップ応答を測る計測スクリプト（単機，2026-12-02）。
+"""速度指令（rc のスティック）のステップ応答を測る計測スクリプト（単機，2026-12-02．12-03 に alt を追加）。
+
+■ 2026-12-03 からの既定：[alt]（交互のステップ）だけを流す
+  目的は学習データを設計する指針（不感帯・整定時間・大きさで形が変わるか）を得ること．
+  1つの軸について，大きさ A = 0.03・0.05・0.10・0.15（--alt-amps）の順に
+    [戻る] 開始点（中央から −向きに A × T_alt / 2）へ戻り，速度 --hold-vtol 以下が --hold-dwell 秒続くまで待つ
+    [+A]  を --alt-t 秒（静止からのステップ）→ [−A] を --alt-t 秒（0 を挟まない反転）→ [0] を --t-stop 秒（停止）
+  を1回とし，--reps 回くり返す．開始点を大きさごとに変えるので，行って戻る動きが中央をはさんで収まる．
+  宇坪の案（0.03 → −0.03 → 0.05 → … を続けて流す）との違い：−A のあと次の +A へ直接つながず，
+  [0] と [戻る] を挟む．理由は (1) 向きの癖（x+ と x− で速さが違う）で位置がずれていき，囲いを出るおそれ，
+  (2) どの +A も静止から始まるので，静止からのステップとしてそろう．
+  電池 1 本（約 4 分で 10 %）に収まるよう，1回の起動は 1 軸 × 2 回まで（約 2.2 分）を勧める：
+    ros2 run dist_learn step_response --axes 0 --reps 2 --label alt_x
+  古い部分（hover / tiny / steps / sweep）は --parts で選べば今までどおり流せる．
 
 目的：(1) むだ時間・時定数・ゲイン（スティック → 定常の速度）を，加速・停止・反転のそれぞれで測る．
 (2) CVAE を学習し直すデータにする（ブレーキ・切り替えの場面を含む）．
@@ -46,7 +59,8 @@
 ■ 記録（log/step_response/<日付>/<時刻>[_label].npz）
   pose_t, pose (N,4) = [x, y, z, yaw]   mocap の全フレーム（受信時刻）
   t, t_pub, seg, kind, cmd (4), x, yaw, v_est   20 Hz の制御ごと（t_pub は publish 直後の時刻）
-      kind: 0 = 戻る（位置制御）, 1 = 加速, 2 = 停止（指令 0）, 3 = 反転, 4 = 往復の片道
+      kind: 0 = 戻る（位置制御）, 1 = 加速, 2 = 停止（指令 0）, 3 = 反転, 4 = 往復の片道,
+            5 = 交互（sign の向きに A．+ は静止から，− は +A からの反転）
   seg_table (M,7) = [kind, axis(0=x,1=y), sign, A, T, rep, off]（off: 開始点・往復の端の中央からの距離），center, yaw0, params
   解析：速度は前後 0.05 s の生の位置に直線をあてはめた傾きで作る（隣どうしの差分は使わない．
   di_excite.py の注意と同じ）．CVAE 用の位置の残差は 20 Hz の x と cmd から作る．
@@ -68,7 +82,7 @@ import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import PoseStamped, Twist
 
-GOTO, STEP, ZERO, REV, SWEEP = 0, 1, 2, 3, 4
+GOTO, STEP, ZERO, REV, SWEEP, ALT = 0, 1, 2, 3, 4, 5
 
 
 def yaw_from_quat(qx, qy, qz, qw) -> float:
@@ -86,6 +100,13 @@ def build_program(a):
     SWEEP: T = 最長の時間, off = 端の位置（中央から）．止まるのに要る距離を見込んで端の手前で終わる．"""
     prog = []
     o = a.offset
+    if "alt" in a.parts:
+        for ax in a.axes:
+            for rep in range(a.reps):
+                for A in a.alt_amps:
+                    oa = min(0.5 * A * a.alt_t * a.alt_gain_plan, a.offset_max)
+                    prog += [(GOTO, ax, 1.0, 0.0, 1.0, rep, oa), (ALT, ax, 1.0, A, a.alt_t, rep, oa),
+                             (ALT, ax, -1.0, A, a.alt_t, rep, oa), (ZERO, ax, -1.0, 0.0, a.t_stop, rep, oa)]
     if "hover" in a.parts:
         prog += [(GOTO, 0, 1.0, 0.0, 1.0, 0, 0.0), (ZERO, 0, 1.0, 0.0, a.hover_time, 0, 0.0)]
     if "tiny" in a.parts:
@@ -164,6 +185,16 @@ class StepResponse(Node):
             v = np.zeros(2)
         return arr[-1, 1:3], arr[-1, 4], v
 
+    def _v_rest(self):
+        """止まったかの判定用の速度（直近 --rest-window 秒の生の位置の直線の傾き．ノイズを抑えるため長め）．"""
+        with self.lock:
+            arr = np.array(self.poses[-200:])
+        sel = arr[arr[:, 0] >= arr[-1, 0] - self.a.rest_window]
+        if len(sel) < 3:
+            return np.full(2, np.inf)
+        tt = sel[:, 0] - sel[:, 0].mean()
+        return np.array([np.polyfit(tt, sel[:, i], 1)[0] for i in (1, 2)])
+
     @staticmethod
     def _rot(yaw):
         c, s = math.cos(yaw), math.sin(yaw)
@@ -235,9 +266,13 @@ class StepResponse(Node):
         if kind != GOTO:
             return el >= T
         if el >= self.a.goto_max:
+            self.get_logger().warn(f"区間 {self.seg}: 開始点で止まりきらないまま進む（{self.a.goto_max:.0f} s）")
             return True
-        return (el >= T and np.linalg.norm(x - self._start_point(ax, sg, off)) < self.a.hold_tol
-                and np.linalg.norm(v) < self.a.hold_vtol)
+        ok = (np.linalg.norm(x - self._start_point(ax, sg, off)) < self.a.hold_tol
+              and np.linalg.norm(self._v_rest()) < self.a.hold_vtol)
+        if not ok or getattr(self, "_ok_seg", None) != self.seg:
+            self._ok_seg, self._ok_since = (self.seg, now) if ok else (None, None)
+        return el >= T and ok and now - self._ok_since >= self.a.hold_dwell
 
     def _tick(self):
         out = Twist()
@@ -270,9 +305,9 @@ class StepResponse(Node):
             self.t_seg = now
         if self.seg >= len(self.program):
             return self.stop("完了")
-        if self.seg != prev and self.program[self.seg][0] in (STEP, SWEEP):
+        if self.seg != prev and self.program[self.seg][0] in (STEP, SWEEP, ALT):
             k = self.program[self.seg]
-            name = "往復" if k[0] == SWEEP else "ステップ"
+            name = {SWEEP: "往復", STEP: "ステップ", ALT: "交互"}[k[0]]
             self.get_logger().info(f"区間 {self.seg}/{len(self.program)} {name}: "
                                    f"A={k[3]:.2f} 軸={'xy'[k[1]]} 向き={'+' if k[2] > 0 else '-'} rep={k[5]}")
         kind, ax, sg, A, _, _, off = self.program[self.seg]
@@ -281,7 +316,7 @@ class StepResponse(Node):
         cb = np.zeros(2)                               # 機体座標のスティック（正規化）
         if kind == GOTO:
             cb = self._pd_to(self._start_point(ax, sg, off), x, v, yaw)
-        elif kind in (STEP, SWEEP):
+        elif kind in (STEP, SWEEP, ALT):
             cb[ax] = sg * A
         elif kind == REV:
             cb[ax] = -sg * A
@@ -329,10 +364,20 @@ def main():
     ap.add_argument("--amps", type=float, nargs="+", default=[0.15, 0.30, 0.45],
                     help="スティックの値（正規化．rc = 100 × 値）")
     ap.add_argument("--axes", type=int, nargs="+", default=[0, 1], help="0 = 機体の x, 1 = y")
-    ap.add_argument("--reps", type=int, default=2)
-    ap.add_argument("--parts", nargs="+", default=["hover", "tiny", "steps", "sweep"],
-                    choices=["hover", "tiny", "steps", "sweep"],
+    ap.add_argument("--reps", type=int, default=2, help="くり返しの回数（alt・steps）")
+    ap.add_argument("--parts", nargs="+", default=["alt"],
+                    choices=["alt", "hover", "tiny", "steps", "sweep"],
                     help="流す部分（電池が持たなければ分けて流す．例: --parts hover tiny steps / --parts sweep）")
+    ap.add_argument("--alt-amps", type=float, nargs="+", default=[0.03, 0.05, 0.10, 0.15],
+                    help="交互のステップの大きさ（小さい順に流す）")
+    ap.add_argument("--alt-t", type=float, default=5.0, help="交互のステップで各向きを保つ時間 [s]")
+    ap.add_argument("--alt-gain-plan", type=float, default=1.0,
+                    help="開始点の見積もりのゲイン（12/02 の実測で 0.15 は約 0.93）")
+    ap.add_argument("--offset-max", type=float, default=0.45, help="開始点の中央からのずれの上限 [m]")
+    ap.add_argument("--rest-window", type=float, default=0.3,
+                    help="止まったかの判定に使う速度を作る区間 [s]（mocap のノイズを抑える）")
+    ap.add_argument("--hold-dwell", type=float, default=1.0,
+                    help="戻ったあと，止まった状態がこの秒数続いたら次へ [s]")
     ap.add_argument("--hover-time", type=float, default=10.0, help="最初に中央で指令 0 のまま待つ時間 [s]")
     ap.add_argument("--tiny-amps", type=float, nargs="+", default=[0.05, 0.10],
                     help="小さいスティック（不感帯・流れ癖を見る）")
@@ -344,7 +389,7 @@ def main():
     ap.add_argument("--dead-plan", type=float, default=0.2, help="往復で止まる距離の見積もりに使うむだ時間 [s]")
     ap.add_argument("--tau-stop-plan", type=float, default=1.0,
                     help="往復で止まる距離の見積もりに使う減速の時定数 [s]（未計測なので加速の 0.7 より大きめ）")
-    ap.add_argument("--t-stop", type=float, default=2.0, help="停止（指令 0）の時間 [s]")
+    ap.add_argument("--t-stop", type=float, default=2.5, help="停止（指令 0）の時間 [s]")
     ap.add_argument("--offset", type=float, default=0.35, help="開始点の中央からのずれ [m]")
     ap.add_argument("--budget", type=float, default=1.0, help="1回の加速で進んでよい距離の目安 [m]")
     ap.add_argument("--g-plan", type=float, default=1.5, help="T_on の見積もりに使うゲイン（大きめ＝安全側）")
@@ -359,7 +404,7 @@ def main():
     ap.add_argument("--goto-max-cmd", type=float, default=0.3, help="戻るときのスティックの上限")
     ap.add_argument("--goto-max", type=float, default=8.0, help="戻る区間の最長 [s]")
     ap.add_argument("--hold-tol", type=float, default=0.05)
-    ap.add_argument("--hold-vtol", type=float, default=0.05)
+    ap.add_argument("--hold-vtol", type=float, default=0.02, help="止まったとみなす速さ [m/s]")
     ap.add_argument("--window", type=float, default=0.05)
     ap.add_argument("--fence", type=float, default=0.85, help="中央からこれ以上離れたら中断 [m]")
     ap.add_argument("--label", default="")
