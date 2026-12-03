@@ -387,8 +387,16 @@ def main():
             if rec["t0"] is not None and t_sim - rec["t0"] >= args_cli.record_seconds:
                 rt = args_cli.record_seconds / (time.perf_counter() - rec["wall0"])
                 out = os.path.expanduser(args_cli.record)
+                import shutil
                 import subprocess
-                r = subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-framerate",
+                ff = shutil.which("ffmpeg")
+                if ff is None:
+                    try:
+                        import imageio_ffmpeg
+                        ff = imageio_ffmpeg.get_ffmpeg_exe()
+                    except ImportError:
+                        ff = "ffmpeg"
+                r = subprocess.run([ff, "-loglevel", "error", "-y", "-framerate",
                                     str(args_cli.record_fps), "-i", os.path.join(rec["dir"], "%05d.png"),
                                     "-pix_fmt", "yuv420p", "-vcodec", "libx264", out])
                 print(f"[INFO] recorded {rec['n']} frames, sim/real time ratio {rt:.2f} -> "
