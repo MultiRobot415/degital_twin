@@ -195,6 +195,10 @@ class ExciteRandom(Node):
         self.rec = {k: [] for k in ("t", "t_pub", "cmd", "x", "yaw", "v_est", "bat", "temph",
                                     "seq_idx", "recenter")}
         self.seq_k, self.recentering = 0, False
+        # 向きの確認（12/03 実機：mocap の向きと Tello の機首が最大 95° ずれていた）．最初に機体の +x へ
+        # スティック heading_cmd を heading_time 秒出し，後半の移動の向きを指令の向き（mocap のヨーで回したもの）と比べる
+        self.hc_done = not self.a.heading_check
+        self.hc_x0 = None
         self.sw = []
         with self.lock:
             self.pose_mark = len(self.poses)
@@ -213,7 +217,7 @@ class ExciteRandom(Node):
             self.pub.publish(Twist())
         except Exception:           # noqa: BLE001
             pass
-        if why in ("fence", "manual abort"):
+        if why in ("fence", "manual abort") and getattr(self, "hc_ok", True):
             self.brake_until = time.perf_counter() + self.a.brake_time
         print(f"stopped ({why})", flush=True)
 
@@ -260,7 +264,27 @@ class ExciteRandom(Node):
         R0 = rot(self.yaw0)
         q = R0.T @ (x - self.center)
         vb = R0.T @ v
-        if self.seq is not None:
+        if not self.hc_done:
+            el = now - self.t_begin
+            if self.hc_x0 is None and el >= self.a.heading_time * 0.4:
+                self.hc_x0 = x.copy()
+            if el >= self.a.heading_time:
+                d = x - self.hc_x0
+                e = rot(yaw) @ np.array([1.0, 0.0])
+                ang = math.degrees(math.atan2(e[0] * d[1] - e[1] * d[0], float(e @ d)))
+                self.hc_angle = ang
+                self.hc_done = True
+                self.hc_ok = np.linalg.norm(d) > 0.03 and abs(ang) <= self.a.heading_tol
+                self.get_logger().info(f"heading check: moved {np.linalg.norm(d):.2f} m, "
+                                       f"angle to commanded {ang:+.0f} deg")
+                if not self.hc_ok:
+                    print(f"*** HEADING MISMATCH: mocap yaw vs Tello nose differ by {ang:+.0f} deg "
+                          f"(or no motion). Stopped with zero command. Check the Motive rigid body "
+                          f"(markers / orientation) before flying again. ***", flush=True)
+                    return self.stop(f"heading mismatch {ang:+.0f} deg")
+                self.t_begin = now          # 列は確認のあとから数える
+            cb = np.array([self.a.heading_cmd, 0.0])
+        elif self.seq is not None:
             # あらかじめ作った列を 1 制御ステップに 1 行流す．中央から --recenter-box 以上離れたら
             # 列を止めて中央へ戻し（PD），止まったら続きから再開する
             if not self.recentering and np.max(np.abs(q)) > self.a.recenter_box:
@@ -320,7 +344,8 @@ class ExciteRandom(Node):
                  **{k: np.array(v) for k, v in self.rec.items()},
                  sw=np.array(self.sw, dtype=float).reshape(-1, 4), center=self.center,
                  yaw0=self.yaw0, dt=self.dt, max_vxy=self.a.max_vxy, end_reason=why,
-                 label=self.a.label, params=str(vars(self.a)))
+                 label=self.a.label, params=str(vars(self.a)),
+                 heading_angle=float(getattr(self, "hc_angle", float("nan"))))
         if not partial:
             print(f"saved: {path} ({len(self.rec['t'])} steps, {len(self.sw)} switches)", flush=True)
 
@@ -346,6 +371,11 @@ def build_parser():
                     help="make_excite_sequence.py で作った列（npz の cmd を 20 Hz で流す）．指定するとランダムは使わない")
     ap.add_argument("--recenter-box", type=float, default=0.55,
                     help="--sequence のとき，中央からこれ以上（各軸）離れたら列を止めて中央へ戻す [m]")
+    ap.add_argument("--no-heading-check", dest="heading_check", action="store_false",
+                    help="最初の向きの確認をしない（既定はする）")
+    ap.add_argument("--heading-cmd", type=float, default=0.10, help="向きの確認で機体の +x へ出すスティック")
+    ap.add_argument("--heading-time", type=float, default=2.5, help="向きの確認の長さ [s]（後半 60 % の移動で判定）")
+    ap.add_argument("--heading-tol", type=float, default=20.0, help="許すずれ [deg]．超えたら指令 0 で止める")
     ap.add_argument("--recenter-tol", type=float, default=0.2, help="戻ったとみなす距離 [m]")
     ap.add_argument("--recenter-max", type=float, default=8.0,
                     help="戻す動作の目安の長さ [s]．過ぎたら，--recenter-resume-box の中にいれば戻りきらなくても再開")
