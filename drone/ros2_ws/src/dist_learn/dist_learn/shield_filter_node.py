@@ -101,6 +101,11 @@ class ShieldFilterNode(Node):
         # 2026-12-03：CVAE の窓にいまの位置 x_k とノミナル入力 u_k を含める（SHIELD の論文どおり．
         # train_cvae.py の既定と同じ）．false はこれまでの窓（1 ステップずれていた．古い重み用）
         self.declare_parameter("ctx_include_current", True)
+        # 2026-12-03：制御に使う CVAE の窓の「過去の入力」の欄に何を入れるか（問題 B1）．
+        #   sent    = 実際に送った入力 u_{k-L+1..k-1}（学習データ＝フィルタなしの飛行と同じ意味．既定）
+        #   nominal = フィルタを通す前のノミナル入力（これまで．ツインで衝突した 12/03 の版）
+        # いまの欄 u_k はどちらでもノミナル入力（送る値はまだ決まっていないため．問題 B2 は未解決）
+        self.declare_parameter("ctx_input", "sent")
         # shield_multi 用：LSEスムースminの鋭さ beta と分散補正の精緻化フラグ
         self.declare_parameter("beta", 1.0)          # 大きいほど min に近い（鋭い）
         self.declare_parameter("use_refined", True)  # True=Thm5.2 / False=Prop5.1(保守的)
@@ -152,6 +157,9 @@ class ShieldFilterNode(Node):
         self.robot_radius = float(self.get_parameter("robot_radius").value)
         self.context_len = int(self.get_parameter("context_len").value)
         self.ctx_cur = bool(self.get_parameter("ctx_include_current").value)
+        self.ctx_input = str(self.get_parameter("ctx_input").value)
+        if self.ctx_input not in ("sent", "nominal"):
+            raise ValueError(f"ctx_input は sent か nominal（{self.ctx_input!r}）")
         self.dt = 1.0 / float(self.get_parameter("rate_hz").value)
         self.pass_z = bool(self.get_parameter("pass_through_z").value)
         self.pass_yaw = bool(self.get_parameter("pass_through_yaw").value)
@@ -296,7 +304,7 @@ class ShieldFilterNode(Node):
         # 文脈バッファ（直近 context_len の (x, u_world) ペア）
         self.ctx_x = deque([np.zeros(2)] * self.context_len, maxlen=self.context_len)
         self.ctx_u = deque([np.zeros(2)] * self.context_len, maxlen=self.context_len)
-        # 記録用：実際に送った入力(world)の文脈．フィルタには渡さない（制御は生指令の文脈のまま）
+        # 実際に送った入力(world)の文脈．ctx_input:=sent なら制御の窓の過去の欄に使う
         self.ctx_u_sent = deque([np.zeros(2)] * self.context_len, maxlen=self.context_len)
         self.pose_rx_t = float("nan")   # 最新 pose の受信時刻（perf_counter）
         self.bat, self.temph, self.templ = -1, -1, -1   # /flight_data（無ければ -1）
@@ -548,7 +556,14 @@ class ShieldFilterNode(Node):
                 self.ctx_x.append(self.pos.copy())
                 self.ctx_u.append(u_nom_world.copy())
             ctx_xs = np.array(self.ctx_x, dtype=np.float32)
-            ctx_us = np.array(self.ctx_u, dtype=np.float32)
+            if self.ctx_input == "sent":
+                # 過去の欄は実際に送った入力，いまの欄はノミナル入力（問題 B1 の修正）
+                if self.ctx_cur:
+                    ctx_us = np.array(list(self.ctx_u_sent)[1:] + [u_nom_world], dtype=np.float32)
+                else:
+                    ctx_us = np.array(self.ctx_u_sent, dtype=np.float32)
+            else:
+                ctx_us = np.array(self.ctx_u, dtype=np.float32)
             u_safe_world = self.filter.filter(
                 self.pos, u_nom_world, obs_all, self.robot_radius, ctx_xs, ctx_us
             )
@@ -604,7 +619,7 @@ class ShieldFilterNode(Node):
             finally:
                 torch.set_rng_state(rng)
 
-        # 文脈更新：★フィルタ前の生指令(world)を保存（CVAEはそれで学習済）
+        # 文脈更新：ノミナル入力（ctx_u）と送った入力（ctx_u_sent）の両方を保存
         if not (self.ctx_cur and self.mode in ("shield", "shield_multi", "sem4")):
             self.ctx_x.append(self.pos.copy())
             self.ctx_u.append(u_nom_world.copy())
@@ -713,7 +728,7 @@ class ShieldFilterNode(Node):
                 n_samples=f.n_samples,
                 fixed_alpha=(np.nan if f.fixed_alpha is None else float(f.fixed_alpha)),
                 correction=f.correction, P=f.P, K=f.K, clip=f.clip, beta=f.beta,
-                dbar=f.dbar, disturbance_units=("position" if f.position_cvae else "velocity"),
+                dbar=f.dbar, ctx_input=self.ctx_input, disturbance_units=("position" if f.position_cvae else "velocity"),
                 lam=f.barrier.lam, gamma=f.barrier.gamma, dt=f.dt, u_max=f.u_max,
                 alpha_mode=f.alpha_mode, slope_mode=f.slope_mode,
                 delta_onesided=f.delta_onesided, alpha_min=f.alpha_min,
