@@ -7,7 +7,7 @@
 #   e.g. bash run_excite_twin.sh 15 twin_arx
 #        bash run_excite_twin.sh 30 twin_gentle --gentle
 # Output: ~/iseita_twin/videos/<time>_<label>.mp4, log npz in ~/research/drone/ros2_ws/log/excite_random/
-set -u
+set +u   # ROS の setup.bash は未定義の変数を参照するので -u にしない
 SEC=${1:-15}
 LABEL=${2:-twin_arx}
 shift $(( $# > 2 ? 2 : $# ))
