@@ -53,8 +53,8 @@ parser.add_argument("--arrow-scale", type=float, default=4.0, help="矢印の長
 parser.add_argument("--record", default="", help="録画の出力（例 ~/iseita_twin/videos/run.mp4）．空なら録らない")
 parser.add_argument("--record-seconds", type=float, default=15.0,
                     help="録画の長さ [s]（水平の指令が初めて 0 でなくなった時刻から）")
-parser.add_argument("--record-fps", type=float, default=20.0)
-parser.add_argument("--record-res", type=int, nargs=2, default=[1280, 720])
+parser.add_argument("--record-fps", type=float, default=10.0)
+parser.add_argument("--record-res", type=int, nargs=2, default=[640, 360])
 parser.add_argument("--record-cam", type=float, nargs=6, default=[0.0, -0.01, 4.5, 0.0, 0.0, 1.0],
                     help="録画カメラの位置 x y z と注視点 x y z（既定は真上から見下ろす）")
 args_cli = parser.parse_args()
@@ -381,13 +381,15 @@ def main():
             if rec["t0"] is not None and t_sim - rec["t0"] >= rec["next"]:
                 img = rec["cam"].get_rgba()
                 if img is not None and getattr(img, "size", 0) > 0:
-                    from PIL import Image
-                    Image.fromarray(np.asarray(img)[:, :, :3].astype(np.uint8)).save(
-                        os.path.join(rec["dir"], f"{rec['n']:05d}.png"))
+                    # 実時間を保つため，ここでは書き出さずメモリに貯める（最後にまとめて PNG にする）
+                    rec.setdefault("frames", []).append(np.asarray(img)[:, :, :3].astype(np.uint8).copy())
                     rec["n"] += 1
                 rec["next"] += 1.0 / args_cli.record_fps
             if rec["t0"] is not None and t_sim - rec["t0"] >= args_cli.record_seconds:
                 rt = args_cli.record_seconds / (time.perf_counter() - rec["wall0"])
+                from PIL import Image
+                for i_f, fr in enumerate(rec.get("frames", [])):
+                    Image.fromarray(fr).save(os.path.join(rec["dir"], f"{i_f:05d}.png"))
                 out = os.path.expanduser(args_cli.record)
                 import shutil
                 import subprocess
