@@ -98,6 +98,9 @@ class ShieldFilterNode(Node):
         self.declare_parameter("delta", 1.0)
         self.declare_parameter("n_samples", 200)
         self.declare_parameter("context_len", 4)
+        # 2026-12-03：CVAE の窓にいまの位置 x_k とノミナル入力 u_k を含める（SHIELD の論文どおり．
+        # train_cvae.py の既定と同じ）．false はこれまでの窓（1 ステップずれていた．古い重み用）
+        self.declare_parameter("ctx_include_current", True)
         # shield_multi 用：LSEスムースminの鋭さ beta と分散補正の精緻化フラグ
         self.declare_parameter("beta", 1.0)          # 大きいほど min に近い（鋭い）
         self.declare_parameter("use_refined", True)  # True=Thm5.2 / False=Prop5.1(保守的)
@@ -145,6 +148,7 @@ class ShieldFilterNode(Node):
         self.max_wz = float(self.get_parameter("max_wz").value)
         self.robot_radius = float(self.get_parameter("robot_radius").value)
         self.context_len = int(self.get_parameter("context_len").value)
+        self.ctx_cur = bool(self.get_parameter("ctx_include_current").value)
         self.dt = 1.0 / float(self.get_parameter("rate_hz").value)
         self.pass_z = bool(self.get_parameter("pass_through_z").value)
         self.pass_yaw = bool(self.get_parameter("pass_through_yaw").value)
@@ -523,6 +527,10 @@ class ShieldFilterNode(Node):
         pose_age = t_ctrl - self.pose_rx_t   # この制御ステップ時点での最新 pose の古さ[s]
         if self.mode in ("shield", "shield_multi", "sem4"):
             # CVAE 文脈（直近 context_len の (x, u_nom_world)）を渡す。トラッキング補正あり。
+            # ctx_include_current なら，いまの位置とノミナル入力を先に入れる（窓 = k-L+1..k）
+            if self.ctx_cur:
+                self.ctx_x.append(self.pos.copy())
+                self.ctx_u.append(u_nom_world.copy())
             ctx_xs = np.array(self.ctx_x, dtype=np.float32)
             ctx_us = np.array(self.ctx_u, dtype=np.float32)
             u_safe_world = self.filter.filter(
@@ -561,7 +569,12 @@ class ShieldFilterNode(Node):
         mu_app, Sig_app = np.full(2, np.nan), np.full((2, 2), np.nan)
         ctx_us_sent = None
         if self.mode == "sem4" and self.record:
-            ctx_us_sent = np.array(self.ctx_u_sent, dtype=np.float32)
+            # 送った入力の文脈．ctx_include_current なら，いまの欄は実際に送った u_k（事後に分かる値．
+            # 「CVAE がいまの入力を知っていたら」の予測＝問題 B の影響を見るため）
+            if self.ctx_cur:
+                ctx_us_sent = np.array(list(self.ctx_u_sent)[1:] + [u_sent_world], dtype=np.float32)
+            else:
+                ctx_us_sent = np.array(self.ctx_u_sent, dtype=np.float32)
             import torch
             rng = torch.get_rng_state()
             try:
@@ -576,8 +589,9 @@ class ShieldFilterNode(Node):
                 torch.set_rng_state(rng)
 
         # 文脈更新：★フィルタ前の生指令(world)を保存（CVAEはそれで学習済）
-        self.ctx_x.append(self.pos.copy())
-        self.ctx_u.append(u_nom_world.copy())
+        if not (self.ctx_cur and self.mode in ("shield", "shield_multi", "sem4")):
+            self.ctx_x.append(self.pos.copy())
+            self.ctx_u.append(u_nom_world.copy())
         self.ctx_u_sent.append(u_sent_world.copy())
 
         # --- バリア値 h・クリアランス sdf を最近傍障害物について計算 ---
