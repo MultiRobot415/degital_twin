@@ -15,11 +15,16 @@
     stop      前 v を 1.5〜3 s → 0 を 2 s
     diagonal  前 v・横 ±w を 1.5〜3 s → 0 を 1 s
     sidestep  横 ±w を 0.6〜1.2 s → 0 を 1.5 s
+    ramp      前 v を 1.5〜3 s → v から 0 へ 0.5〜2 s で毎ステップ少しずつ下げる → 0 を 1.5 s（QP の減速の形）
+    curve     前 v を 1〜2 s → 前 v のまま横を 0 から ±w へ 1〜2 s で少しずつ上げる → そのまま 0.5〜1 s → 0 を 1 s
+  12/03 夕（宇坪と決定）：区間の長さは 0.05 s（制御の周期．フィルタは毎ステップ入力を変えうる）〜 5 s（整定時間
+  約 2 s より長い）の対数一様（0.1〜10 Hz の各桁に同じくらい）．0.4 s より短い区間は前の値から ±small_step 以内の
+  変化にする（QP の出力は状態に対して連続なので，毎ステップの変化は小さい．小刻みな全反転も避ける）
   ブロックの種類は確率 p_maneuver で maneuver．どのブロックも，流してから指令 0 で 3 s たつまでの予測の位置が
   各軸 ±box に収まる候補だけを採用する（最大 60 回引く．だめなら 0 を 1 s）．
   python make_excite_sequence.py --seed 1 --duration 170 --out sequences/excite_seq_s1.npz --fig seq_s1.png
 出力 npz：cmd (N,2)（20 Hz のスティック，機体の x・y），pred_pos，pred_vel，blocks（[開始 s, 種類, 長さ s]），params
-  種類：0 random, 1 avoid, 2 brake, 3 stop, 4 diagonal, 5 sidestep, 9 zero（採用できず 0）
+  種類：0 random, 1 avoid, 2 brake, 3 stop, 4 diagonal, 5 sidestep, 6 ramp, 7 curve, 9 zero（採用できず 0）
 """
 import argparse
 import copy
@@ -33,7 +38,8 @@ sys.path.insert(0, HERE)
 from plant_models import TelloARX  # noqa: E402
 
 DT = 0.05
-KINDS = {"random": 0, "avoid": 1, "brake": 2, "stop": 3, "diagonal": 4, "sidestep": 5, "zero": 9}
+KINDS = {"random": 0, "avoid": 1, "brake": 2, "stop": 3, "diagonal": 4, "sidestep": 5, "ramp": 6, "curve": 7,
+         "zero": 9}
 
 
 class Plant:
@@ -59,19 +65,24 @@ def rows(c, T):
     return [np.asarray(c, float)] * n_of(T)
 
 
-def random_block(rng, a):
+def random_block(rng, a, last):
     out = []
     for ax in range(2):
         seq, t = [], 0.0
+        c_prev = float(last[ax])
         while t < a.block_len:
+            T = float(np.exp(rng.uniform(np.log(a.t_min), np.log(a.t_max))))
             r = rng.random()
-            if r < a.p_zero:
+            if T < a.short_hold:
+                # 短い区間は前の値から少しだけ変える（QP の出力のように毎ステップ少しずつ）
+                c = float(np.clip(c_prev + rng.uniform(-a.small_step, a.small_step), -a.amp_max, a.amp_max))
+            elif r < a.p_zero:
                 c = 0.0
             elif r < a.p_zero + a.p_small:
                 c = float(rng.uniform(0.02, 0.06)) * rng.choice([-1, 1])
             else:
                 c = float(rng.uniform(0.06, a.amp_max)) * rng.choice([-1, 1])
-            T = float(np.exp(rng.uniform(np.log(a.t_min), np.log(a.t_max))))
+            c_prev = c
             seq += [c] * n_of(T)
             t += n_of(T) * DT
         out.append(seq)
@@ -104,6 +115,14 @@ def maneuver_block(rng, a, kind):
         return rows(c(v, w), U(1.5, 3)) + rows(c(0, 0), 1.0)
     if kind == "sidestep":
         return rows(c(0, w), U(0.6, 1.2)) + rows(c(0, 0), 1.5)
+    if kind == "ramp":
+        nr = n_of(U(0.5, 2.0))
+        return (rows(c(v, 0), U(1.5, 3)) + [c(v * (1 - (j + 1) / nr), 0) for j in range(nr)]
+                + rows(c(0, 0), 1.5))
+    if kind == "curve":
+        nr = n_of(U(1.0, 2.0))
+        return (rows(c(v, 0), U(1, 2)) + [c(v, w * (j + 1) / nr) for j in range(nr)]
+                + rows(c(v, w), U(0.5, 1)) + rows(c(0, 0), 1.0))
     raise ValueError(kind)
 
 
@@ -123,7 +142,9 @@ def main():
     ap.add_argument("--amp-max", type=float, default=0.15)
     ap.add_argument("--p-zero", type=float, default=0.15)
     ap.add_argument("--p-small", type=float, default=0.15)
-    ap.add_argument("--t-min", type=float, default=0.4)
+    ap.add_argument("--t-min", type=float, default=0.05, help="区間の最短 [s]（制御の周期）")
+    ap.add_argument("--short-hold", type=float, default=0.4, help="これより短い区間は前の値から小さく変える [s]")
+    ap.add_argument("--small-step", type=float, default=0.03, help="短い区間の変化の上限（スティック）")
     ap.add_argument("--t-max", type=float, default=5.0)
     ap.add_argument("--block-len", type=float, default=6.0, help="ランダムなブロックの長さ [s]")
     ap.add_argument("--p-maneuver", type=float, default=0.5, help="ブロックが動作の型になる確率")
@@ -135,12 +156,13 @@ def main():
     rng = np.random.default_rng(a.seed)
     plant = Plant()
     cmd, pos, vel, blocks = [], [], [], []
-    names = ["avoid", "brake", "stop", "diagonal", "sidestep"]
+    names = ["avoid", "brake", "stop", "diagonal", "sidestep", "ramp", "curve"]
     while len(cmd) < N:
         chosen = None
         for _ in range(60):
             kind = names[int(rng.integers(len(names)))] if rng.random() < a.p_maneuver else "random"
-            blk = random_block(rng, a) if kind == "random" else maneuver_block(rng, a, kind)
+            last = cmd[-1] if cmd else np.zeros(2)
+            blk = random_block(rng, a, last) if kind == "random" else maneuver_block(rng, a, kind)
             if fits(plant, blk, a):
                 chosen = (kind, blk)
                 break
@@ -166,7 +188,7 @@ def main():
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
         t = np.arange(len(cmd)) * DT
-        shade = {1: "#fde2c8", 2: "#e3d7f5", 3: "#f9d0d0", 4: "#d4ecd9", 5: "#d6e6f7"}
+        shade = {1: "#fde2c8", 2: "#e3d7f5", 3: "#f9d0d0", 4: "#d4ecd9", 5: "#d6e6f7", 6: "#f3e3b5", 7: "#e0e0e0"}
         fig, axs = plt.subplots(3, 1, figsize=(11, 7.4), gridspec_kw=dict(height_ratios=[1, 1, 1.2]))
         for i, (nm, col) in enumerate((("x", "#257de0"), ("y", "#f47230"))):
             for t0, k, L in blocks:
@@ -181,7 +203,7 @@ def main():
             axs[i].grid(True, color="#e6e6e6", lw=0.6)
             axs[i].set_xlim(0, t[-1])
         axs[1].set_xlabel("time [s]   (shading: orange avoid, purple brake, red stop, green diagonal, "
-                          "blue sidestep, none random)", fontsize=8)
+                          "blue sidestep, yellow ramp, gray curve, none random)", fontsize=8)
         axs[2].plot(pos[:, 0], pos[:, 1], color="#1a1a1a", lw=0.7)
         b = a.box
         axs[2].plot([-b, b, b, -b, -b], [-b, -b, b, b, -b], "--", color="#d03b3b", lw=0.8)
