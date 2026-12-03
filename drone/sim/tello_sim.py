@@ -55,7 +55,7 @@ parser.add_argument("--record-seconds", type=float, default=15.0,
                     help="録画の長さ [s]（水平の指令が初めて 0 でなくなった時刻から）")
 parser.add_argument("--record-fps", type=float, default=10.0)
 parser.add_argument("--record-res", type=int, nargs=2, default=[640, 360])
-parser.add_argument("--record-cam", type=float, nargs=6, default=[0.0, -0.01, 4.5, 0.0, 0.0, 1.0],
+parser.add_argument("--record-cam", type=float, nargs=6, default=[0.0, -0.01, 14.0, 0.0, 0.0, 1.0],
                     help="録画カメラの位置 x y z と注視点 x y z（既定は真上から見下ろす）")
 args_cli = parser.parse_args()
 
@@ -295,8 +295,8 @@ def main():
     stage = get_current_stage()
     arrows = None
     if not args_cli.no_arrows:
-        arrows = (Arrow(stage, "/World/Viz/ref_vel", (0.1, 0.75, 0.25)),
-                  Arrow(stage, "/World/Viz/act_vel", (0.15, 0.4, 0.95)))
+        arrows = (Arrow(stage, "/World/Viz/ref_vel", (0.1, 0.75, 0.25), radius=0.03),
+                  Arrow(stage, "/World/Viz/act_vel", (0.15, 0.4, 0.95), radius=0.014))
     rec = None
     if args_cli.record:
         from isaacsim.sensors.camera import Camera
