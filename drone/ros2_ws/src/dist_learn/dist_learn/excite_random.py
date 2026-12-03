@@ -265,11 +265,19 @@ class ExciteRandom(Node):
             # 列を止めて中央へ戻し（PD），止まったら続きから再開する
             if not self.recentering and np.max(np.abs(q)) > self.a.recenter_box:
                 self.recentering = True
+                self.t_rc0 = now
+                self.rc_int = np.zeros(2)
                 self.get_logger().info(f"recenter at row {self.seq_k} (|q| = {np.max(np.abs(q)):.2f} m)")
-            if self.recentering and np.linalg.norm(q) < self.a.recenter_tol and np.linalg.norm(v) < 0.05:
+            if self.recentering and (np.linalg.norm(q) < self.a.recenter_tol
+                                     or now - self.t_rc0 > self.a.recenter_max):
                 self.recentering = False
+                self.get_logger().info(f"resume at row {self.seq_k} after {now - self.t_rc0:.1f} s "
+                                       f"(|q| = {np.linalg.norm(q):.2f} m)")
             if self.recentering:
-                cb = self._pd_center(x, v, yaw)
+                # PD に積分を足す（12/03 実機：一定の向きに押されて P だけでは 0.15 m 手前で止まり，抜けられなかった）
+                self.rc_int = np.clip(self.rc_int + (self.center - x) * self.dt, -0.5, 0.5)
+                vw = self.a.kp_hold * (self.center - x) - self.a.kd_hold * v + self.a.ki_hold * self.rc_int
+                cb = np.clip((rot(yaw).T @ vw) / self.a.max_vxy, -self.a.amp_max, self.a.amp_max)
             else:
                 cb = np.array(self.seq[self.seq_k], dtype=float)
                 if self.seq_k == 0 or np.any(self.seq[self.seq_k] != self.seq[self.seq_k - 1]):
@@ -335,9 +343,12 @@ def build_parser():
     ap.add_argument("--seed", type=int, default=0, help="乱数（本番は1本ごとに変える）")
     ap.add_argument("--sequence", default="",
                     help="make_excite_sequence.py で作った列（npz の cmd を 20 Hz で流す）．指定するとランダムは使わない")
-    ap.add_argument("--recenter-box", type=float, default=0.55,
+    ap.add_argument("--recenter-box", type=float, default=0.65,
                     help="--sequence のとき，中央からこれ以上（各軸）離れたら列を止めて中央へ戻す [m]")
-    ap.add_argument("--recenter-tol", type=float, default=0.12, help="戻ったとみなす距離 [m]")
+    ap.add_argument("--recenter-tol", type=float, default=0.2, help="戻ったとみなす距離 [m]")
+    ap.add_argument("--recenter-max", type=float, default=8.0,
+                    help="戻す動作の最長 [s]．過ぎたら戻りきらなくても列を再開する（止まりっぱなしにしない）")
+    ap.add_argument("--ki-hold", type=float, default=0.6, help="戻す動作の積分ゲイン")
     ap.add_argument("--max-vxy", type=float, default=1.0)
     ap.add_argument("--kp-hold", type=float, default=0.8)
     ap.add_argument("--kd-hold", type=float, default=0.6)
