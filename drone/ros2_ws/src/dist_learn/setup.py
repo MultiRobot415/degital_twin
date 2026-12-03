@@ -30,6 +30,7 @@ setup(
             "plot_cross3 = dist_learn.plot_cross3:main",
             "di_excite = dist_learn.di_excite:main",
             "step_response = dist_learn.step_response:main",
+            "excite_random = dist_learn.excite_random:main",
             "di_filter_node = dist_learn.di_filter_node:main",
         ],
     },
