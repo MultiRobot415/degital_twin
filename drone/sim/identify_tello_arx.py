@@ -109,6 +109,8 @@ def main():
     ap.add_argument("--amp", type=float, default=0.15)
     ap.add_argument("--out", default="tello_arx_20261202.json")
     ap.add_argument("--fig", default="")
+    ap.add_argument("--na-max", type=int, default=6)
+    ap.add_argument("--nb-max", type=int, default=24)
     a = ap.parse_args()
     tr = sum((sequences(p, a.amp) for p in a.train), [])
     va = sum((sequences(p, a.amp) for p in a.val), [])
@@ -116,8 +118,8 @@ def main():
           f"val {len(va)} ({sum(len(q['u']) for q in va)} steps)")
     best = None
     table = []
-    for na in range(1, 5):
-        for nb in range(1, 15):
+    for na in range(1, a.na_max + 1):
+        for nb in range(1, a.nb_max + 1):
             for m in (0, 2, 4, 6):
                 th = fit(tr, na, nb, m)
                 stable = all(np.all(np.abs(np.roots(np.r_[1, -th[k][:na]])) < 1) for k in th)
