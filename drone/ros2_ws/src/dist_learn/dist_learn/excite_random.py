@@ -24,6 +24,14 @@
     が ±box を出るなら，まず T を縮める（t_min まで）→ だめなら向きを中央へ → だめなら 0
   t_min = 0.4 s はむだ時間（約 0.2 s）の約 2 倍：どの指令も効き始めてから切り替わる．
 
+■ 2026-12-03 午後：あらかじめ作った列を流す --sequence（宇坪の案）
+  その場でランダムに決める方式では，実機で指令の大きさの平均が 0.05 しかなく「ほとんど動かない」，位置が
+  片側へずれて 72 s で囲いの外に出た．そこで drone/sim/make_excite_sequence.py で列を作り（同定した Tello の
+  モデルで先の位置を予測して ±0.4 m に収まる区間だけ採用），ツインで確かめてから実機に流す：
+    ros2 run dist_learn excite_random --sequence ~/research/drone/sim/sequences/excite_seq_s1.npz --label seq1
+  実機でのずれは，中央から --recenter-box（0.55 m）離れたら列を止めて中央へ戻し，続きから再開して吸収する．
+  記録の seq_idx（列の何行目か．戻っている間は -1），recenter（戻っている間 True）．sw は [t, -1, cx, cy]．
+
 ■ 段階（12/03 宇坪と決定）
   まず --gentle（下限 0.6 s・最大 0.10・30 s）で1本，揺れ・温度・電池の減りを見る → 本番（既定）
     ros2 run dist_learn excite_random --gentle --label gentle
@@ -120,6 +128,11 @@ class ExciteRandom(Node):
     def __init__(self, args):
         super().__init__("excite_random")
         self.a = args
+        self.seq = None
+        if args.sequence:
+            self.seq = np.load(os.path.expanduser(args.sequence))["cmd"].astype(float)
+            print(f"sequence {args.sequence}: {len(self.seq)} rows = {len(self.seq) / args.rate:.0f} s, "
+                  f"mean |cmd| {np.abs(self.seq).mean(0).round(3)}", flush=True)
         self.dt = 1.0 / args.rate
         self.poses = []
         self.nom = np.zeros(4)
@@ -179,7 +192,9 @@ class ExciteRandom(Node):
         self.sched = [Schedule(self.a, self.a.seed * 2 + i) for i in range(2)]
         self.t_begin = time.perf_counter()
         self._t_autosave = self.t_begin
-        self.rec = {k: [] for k in ("t", "t_pub", "cmd", "x", "yaw", "v_est", "bat", "temph")}
+        self.rec = {k: [] for k in ("t", "t_pub", "cmd", "x", "yaw", "v_est", "bat", "temph",
+                                    "seq_idx", "recenter")}
+        self.seq_k, self.recentering = 0, False
         self.sw = []
         with self.lock:
             self.pose_mark = len(self.poses)
@@ -236,19 +251,37 @@ class ExciteRandom(Node):
         if 0 <= self.bat <= self.a.bat_min:
             return self.stop(f"battery {self.bat} %")
         now = time.perf_counter()
-        if now - self.t_begin >= self.a.duration:
+        if self.seq is None and now - self.t_begin >= self.a.duration:
+            return self.stop("done")
+        if self.seq is not None and self.seq_k >= len(self.seq):
             return self.stop("done")
         t_pub_now = now - self._t0
         # 機体の軸での位置・速度（開始時のヨー yaw0 の向き）
         R0 = rot(self.yaw0)
         q = R0.T @ (x - self.center)
         vb = R0.T @ v
-        for i, s in enumerate(self.sched):
-            if now - s.t0 >= s.T:
-                c, T = s.next_segment(float(q[i]), float(vb[i]))
-                s.t0 = now
-                self.sw.append([t_pub_now, i, c, T])
-        cb = np.array([s.c for s in self.sched])
+        if self.seq is not None:
+            # あらかじめ作った列を 1 制御ステップに 1 行流す．中央から --recenter-box 以上離れたら
+            # 列を止めて中央へ戻し（PD），止まったら続きから再開する
+            if not self.recentering and np.max(np.abs(q)) > self.a.recenter_box:
+                self.recentering = True
+                self.get_logger().info(f"recenter at row {self.seq_k} (|q| = {np.max(np.abs(q)):.2f} m)")
+            if self.recentering and np.linalg.norm(q) < self.a.recenter_tol and np.linalg.norm(v) < 0.05:
+                self.recentering = False
+            if self.recentering:
+                cb = self._pd_center(x, v, yaw)
+            else:
+                cb = np.array(self.seq[self.seq_k], dtype=float)
+                if self.seq_k == 0 or np.any(self.seq[self.seq_k] != self.seq[self.seq_k - 1]):
+                    self.sw.append([t_pub_now, -1, cb[0], cb[1]])
+                self.seq_k += 1
+        else:
+            for i, s in enumerate(self.sched):
+                if now - s.t0 >= s.T:
+                    c, T = s.next_segment(float(q[i]), float(vb[i]))
+                    s.t0 = now
+                    self.sw.append([t_pub_now, i, c, T])
+            cb = np.array([s.c for s in self.sched])
         wz = self.a.kp_yaw * math.atan2(math.sin(self.yaw0 - yaw), math.cos(self.yaw0 - yaw))
         out.linear.x, out.linear.y = float(cb[0]), float(cb[1])
         out.angular.z = float(np.clip(wz, -1, 1))
@@ -258,6 +291,8 @@ class ExciteRandom(Node):
         r["cmd"].append([out.linear.x, out.linear.y, out.linear.z, out.angular.z])
         r["x"].append(x); r["yaw"].append(yaw); r["v_est"].append(v)
         r["bat"].append(self.bat); r["temph"].append(self.temph)
+        r["seq_idx"].append(self.seq_k - 1 if (self.seq is not None and not self.recentering) else -1)
+        r["recenter"].append(bool(self.recentering))
         if now - self._t_autosave >= self.a.autosave:
             try:
                 self.save("autosave", partial=True)
@@ -298,6 +333,11 @@ def build_parser():
     ap.add_argument("--dead-plan", type=float, default=0.2)
     ap.add_argument("--tau-plan", type=float, default=0.8, help="予測で指令を変えても進む分の時間 [s]")
     ap.add_argument("--seed", type=int, default=0, help="乱数（本番は1本ごとに変える）")
+    ap.add_argument("--sequence", default="",
+                    help="make_excite_sequence.py で作った列（npz の cmd を 20 Hz で流す）．指定するとランダムは使わない")
+    ap.add_argument("--recenter-box", type=float, default=0.55,
+                    help="--sequence のとき，中央からこれ以上（各軸）離れたら列を止めて中央へ戻す [m]")
+    ap.add_argument("--recenter-tol", type=float, default=0.12, help="戻ったとみなす距離 [m]")
     ap.add_argument("--max-vxy", type=float, default=1.0)
     ap.add_argument("--kp-hold", type=float, default=0.8)
     ap.add_argument("--kd-hold", type=float, default=0.6)
