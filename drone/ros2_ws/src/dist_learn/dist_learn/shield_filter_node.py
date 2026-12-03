@@ -60,6 +60,11 @@ from nav_msgs.msg import Path
 from visualization_msgs.msg import Marker, MarkerArray
 
 
+# sem4 で self.filter.last から毎ステップ記録するスカラー（hw_filter.Seminar4Filter が入れる）
+SEM4_SCALARS = ("alpha_solved", "risk_floor", "sigma_F", "delta_F", "var_rel_F", "slope_F",
+                "s_min_F", "h0_F", "B_used", "C_w", "C_tr", "corr_used", "bennett_ratio")
+
+
 def yaw_from_quat(qx, qy, qz, qw) -> float:
     return math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
 
@@ -134,6 +139,7 @@ class ShieldFilterNode(Node):
         self.declare_parameter("record", True)
         self.declare_parameter("log_root",
                                os.path.expanduser("~/research/drone/ros2_ws/log"))
+        self.declare_parameter("autosave_sec", 30.0)   # 途中保存の間隔[s]（同じファイルに上書き．<=0 で無効）
 
         self.max_vxy = float(self.get_parameter("max_vxy").value)
         self.max_wz = float(self.get_parameter("max_wz").value)
@@ -270,10 +276,20 @@ class ShieldFilterNode(Node):
         # 文脈バッファ（直近 context_len の (x, u_world) ペア）
         self.ctx_x = deque([np.zeros(2)] * self.context_len, maxlen=self.context_len)
         self.ctx_u = deque([np.zeros(2)] * self.context_len, maxlen=self.context_len)
+        # 記録用：実際に送った入力(world)の文脈．フィルタには渡さない（制御は生指令の文脈のまま）
+        self.ctx_u_sent = deque([np.zeros(2)] * self.context_len, maxlen=self.context_len)
+        self.pose_rx_t = float("nan")   # 最新 pose の受信時刻（perf_counter）
+        self.bat, self.temph, self.templ = -1, -1, -1   # /flight_data（無ければ -1）
 
         # --- I/O ---
         self.create_subscription(PoseStamped, "/tello/pose", self._on_pose, 10)
         self.create_subscription(Twist, "/cmd_vel_nom", self._on_cmd_nom, 10)
+        # 電池・温度（実機の tello_driver だけが出す．sim や tello_msgs の無い環境では -1 のまま）
+        try:
+            from tello_msgs.msg import FlightData
+            self.create_subscription(FlightData, "/flight_data", self._on_flight_data, 10)
+        except ImportError:
+            self.get_logger().info("tello_msgs が無いので /flight_data は記録しない（-1）")
         # mocap 由来の障害物位置（任意）。指定時は毎メッセージで self.obstacles を更新
         if self.obstacle_topic:
             from std_msgs.msg import Float32MultiArray
@@ -305,7 +321,17 @@ class ShieldFilterNode(Node):
         self._rec = {k: [] for k in
                      ("t", "px", "py", "yaw", "unom", "usafe", "h", "sdf", "alpha",
                       "slack", "mu_d", "Sigma_d", "h_lse", "cbf_a", "cbf_b", "violated",
-                      "B", "alpha_status", "proxy_ok")}
+                      "B", "alpha_status", "proxy_ok",
+                      # 全モード：実際に送った指令・計算時間・pose の古さ・publish 時刻・電池温度
+                      "u_sent", "u_sent_world", "t_filter", "pose_age", "t_pub",
+                      "bat", "temph", "templ",
+                      # sem4：CVAE の文脈・送った入力での予測・Freedman の材料・補正項の内訳
+                      "ctx_xs", "ctx_us", "ctx_us_sent", "mu_d_applied", "Sigma_d_applied")
+                     + SEM4_SCALARS}
+        # 保存先は起動時に1つ決める（途中保存も終了時の保存も同じファイルに上書き）
+        self._t_start = datetime.now()
+        self._t_autosave = time.perf_counter()
+        self.autosave_sec = float(self.get_parameter("autosave_sec").value)
         self._slack_steps = 0      # スラックが効いた（s>0）ステップ数
         self._slack_peak = 0.0     # そのピーク[m/s]
 
@@ -474,7 +500,11 @@ class ShieldFilterNode(Node):
         p, q = msg.pose.position, msg.pose.orientation
         self.pos = np.array([p.x, p.y])
         self.yaw = yaw_from_quat(q.x, q.y, q.z, q.w)
+        self.pose_rx_t = time.perf_counter()
         self.have_pose = True
+
+    def _on_flight_data(self, msg):
+        self.bat, self.temph, self.templ = int(msg.bat), int(msg.temph), int(msg.templ)
 
     def _on_cmd_nom(self, msg: Twist):
         self.u_nom_body = np.array([msg.linear.x, msg.linear.y, msg.linear.z, msg.angular.z])
@@ -489,6 +519,8 @@ class ShieldFilterNode(Node):
         # mocap 由来の障害物 + 会場境界の壁。壁は wall_enable=false なら空リスト。
         obs_all = self._all_obstacles()
 
+        t_ctrl = time.perf_counter()
+        pose_age = t_ctrl - self.pose_rx_t   # この制御ステップ時点での最新 pose の古さ[s]
         if self.mode in ("shield", "shield_multi", "sem4"):
             # CVAE 文脈（直近 context_len の (x, u_nom_world)）を渡す。トラッキング補正あり。
             ctx_xs = np.array(self.ctx_x, dtype=np.float32)
@@ -501,6 +533,7 @@ class ShieldFilterNode(Node):
             u_safe_world = self.filter.filter(
                 self.pos, u_nom_world, obs_all, self.robot_radius
             )
+        t_filter = time.perf_counter() - t_ctrl
 
         # 実際に使われたスラック[m/s]。>0 は「このステップは CBF の減衰条件を満たせず
         # 緩めた（＝安全余裕を削って進んだ）」の意味。slack 無効時も clip 違反を拾う。
@@ -519,10 +552,33 @@ class ShieldFilterNode(Node):
         out.linear.z = float(self.u_nom_body[2]) if self.pass_z else 0.0
         out.angular.z = float(self.u_nom_body[3]) if self.pass_yaw else 0.0
         self.cmd_pub.publish(out)
+        t_pub = time.perf_counter() - self._t0
+        # 実際に送った xy 指令を world[m/s] に戻したもの（body 正規化の ±1 で切った後）
+        u_sent_world = self._body_to_world(bx, by)
+
+        # 記録用：送った入力の文脈で CVAE をもう一度回す（フィルタには使わない）。
+        # torch の乱数状態を戻して，次のステップの本来の予測が受ける乱数を変えない
+        mu_app, Sig_app = np.full(2, np.nan), np.full((2, 2), np.nan)
+        ctx_us_sent = None
+        if self.mode == "sem4" and self.record:
+            ctx_us_sent = np.array(self.ctx_u_sent, dtype=np.float32)
+            import torch
+            rng = torch.get_rng_state()
+            try:
+                with torch.no_grad():
+                    m_, S_ = self.filter.cvae.predict(ctx_xs, ctx_us_sent, self.filter.n_samples)
+                mu_app = np.asarray(m_, float)[:2]
+                Sig_app = np.asarray(S_, float)[:2, :2]
+            except Exception as e:  # noqa: BLE001  記録用なので失敗しても制御は止めない
+                self.get_logger().warn(f"送った入力での CVAE 予測に失敗: {e}",
+                                       throttle_duration_sec=5.0)
+            finally:
+                torch.set_rng_state(rng)
 
         # 文脈更新：★フィルタ前の生指令(world)を保存（CVAEはそれで学習済）
         self.ctx_x.append(self.pos.copy())
         self.ctx_u.append(u_nom_world.copy())
+        self.ctx_u_sent.append(u_sent_world.copy())
 
         # --- バリア値 h・クリアランス sdf を最近傍障害物について計算 ---
         h, sdf = self._barrier_state(self.pos)
@@ -552,6 +608,12 @@ class ShieldFilterNode(Node):
             a_attr = getattr(self.filter, "_alpha", np.nan)   # sem4 では _alpha はメソッド
             r["alpha"].append(float(a_attr) if isinstance(a_attr, (int, float)) else np.nan)
             r["slack"].append(slack)
+            r["u_sent"].append([out.linear.x, out.linear.y, out.linear.z, out.angular.z])
+            r["u_sent_world"].append(u_sent_world.copy())
+            r["t_filter"].append(t_filter); r["pose_age"].append(pose_age)
+            r["t_pub"].append(t_pub)
+            r["bat"].append(self.bat); r["temph"].append(self.temph)
+            r["templ"].append(self.templ)
             if self.mode == "sem4":
                 # 1ステップの条件・外乱の仮定をオフラインで確かめるための記録
                 L = self.filter.last
@@ -566,6 +628,18 @@ class ShieldFilterNode(Node):
                 r["B"].append(float(L.get("B", np.nan)))
                 r["alpha_status"].append(str(L.get("alpha_status", "")))
                 r["proxy_ok"].append(bool(L.get("proxy_ok", True)))
+                r["ctx_xs"].append(ctx_xs.astype(float)); r["ctx_us"].append(ctx_us.astype(float))
+                r["ctx_us_sent"].append(ctx_us_sent.astype(float))
+                r["mu_d_applied"].append(mu_app); r["Sigma_d_applied"].append(Sig_app)
+                for k in SEM4_SCALARS:
+                    r[k].append(float(L.get(k, np.nan)))
+            # 途中保存（起動時に決めた同じファイルに上書き）
+            if self.autosave_sec > 0 and time.perf_counter() - self._t_autosave >= self.autosave_sec:
+                self._t_autosave = time.perf_counter()
+                try:
+                    self.save_record(partial=True)
+                except Exception as e:  # noqa: BLE001
+                    self.get_logger().warn(f"途中保存に失敗: {e}")
 
     def _barrier_state(self, pos):
         """最近傍障害物について h_smooth と sdf を返す（記録・可視化用。壁も含む）。"""
@@ -582,11 +656,11 @@ class ShieldFilterNode(Node):
                 best_h = b.h_smooth(pos, obs.position, R)
         return float(best_h), float(best_sdf)
 
-    def save_record(self):
-        """記録を log/traj/<日付>/<時刻>_<mode>.npz に保存。"""
+    def save_record(self, partial=False):
+        """記録を log/traj/<日付>/<起動時刻>_<mode>.npz に保存（途中保存も同じファイルに上書き）。"""
         if not self.record or not self._rec["t"]:
             return
-        now = datetime.now()
+        now = self._t_start
         out_dir = os.path.join(self.log_root, "traj", now.strftime("%Y-%m-%d"))
         os.makedirs(out_dir, exist_ok=True)
         # 機体名(ノード名)をファイル名に入れる：マルチエージェントで2機が同じ秒に
@@ -604,6 +678,10 @@ class ShieldFilterNode(Node):
                 cbf_b=np.array(r["cbf_b"]), violated=np.array(r["violated"]),
                 B=np.array(r["B"]), alpha_status=np.array(r["alpha_status"]),
                 proxy_ok=np.array(r["proxy_ok"]),
+                **{k: np.array(r[k]) for k in ("ctx_xs", "ctx_us", "ctx_us_sent", "mu_d_applied",
+                                               "Sigma_d_applied") + SEM4_SCALARS},
+                n_samples=f.n_samples,
+                fixed_alpha=(np.nan if f.fixed_alpha is None else float(f.fixed_alpha)),
                 correction=f.correction, P=f.P, K=f.K, clip=f.clip, beta=f.beta,
                 lam=f.barrier.lam, gamma=f.barrier.gamma, dt=f.dt, u_max=f.u_max,
                 alpha_mode=f.alpha_mode, slope_mode=f.slope_mode,
@@ -621,6 +699,9 @@ class ShieldFilterNode(Node):
             sdf=np.array(r["sdf"]),
             alpha=np.array(r["alpha"]),
             slack=np.array(r["slack"]),
+            **{k: np.array(r[k]) for k in ("u_sent", "u_sent_world", "t_filter", "pose_age",
+                                           "t_pub", "bat", "temph", "templ")},
+            partial=bool(partial),
             obstacles=np.array([[o.position[0], o.position[1], o.radius]
                                 for o in self.obstacles]),
             wall_bounds=np.array(self.wall_bounds if self.wall_enable else []),
@@ -628,6 +709,8 @@ class ShieldFilterNode(Node):
             robot_radius=float(self.robot_radius),
             mode=self.mode,
         )
+        if partial:
+            return out
         n_unsafe = int(np.sum(np.array(r["sdf"]) < 0))
         sl = np.array(r["slack"])
         self.get_logger().info(
@@ -646,15 +729,16 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
-        # 終了時に停止指令＆記録の保存
-        try:
-            node.cmd_pub.publish(Twist())
-        except Exception:
-            pass
+        # 終了時：先に記録を保存し，それから停止指令（Ctrl-C で ROS が先に止まると
+        # publish が例外になり保存まで届かないことがあるため．step_response.py と同じ順）
         try:
             node.save_record()
         except Exception as e:
             print(f"[shield] 記録保存に失敗: {e}")
+        try:
+            node.cmd_pub.publish(Twist())
+        except Exception:
+            pass
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
