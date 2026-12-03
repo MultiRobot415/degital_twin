@@ -42,6 +42,19 @@ parser.add_argument("--dyn-file", default="",
 parser.add_argument("--realtime", action="store_true",
                     help="シミュレーション時間を実時間に合わせる（ROS のノードは実時間で動くため）")
 parser.add_argument("--seed", type=int, default=0, help="速度ノイズの乱数の種")
+# --- 2026-12-03 追加：実機から同定したモデル・速度の矢印・録画 ---
+parser.add_argument("--dyn-model", default="", choices=["", "tello_arx"],
+                    help="tello_arx = 12/02 の実機ログから同定したモデル（plant_models.TelloARX，20 Hz で更新）．"
+                         "指定すると --dyn-preset より優先")
+parser.add_argument("--arx-file", default="", help="同定の結果（既定は同じフォルダの tello_arx_20261202.json）")
+parser.add_argument("--no-arrows", action="store_true",
+                    help="速度の矢印を出さない（既定は出す：緑 = 参照速度（指令），青 = 実際の速度）")
+parser.add_argument("--arrow-scale", type=float, default=3.0, help="矢印の長さ [m per (m/s)]")
+parser.add_argument("--record", default="", help="録画の出力（例 ~/iseita_twin/videos/run.mp4）．空なら録らない")
+parser.add_argument("--record-seconds", type=float, default=15.0,
+                    help="録画の長さ [s]（水平の指令が初めて 0 でなくなった時刻から）")
+parser.add_argument("--record-fps", type=float, default=20.0)
+parser.add_argument("--record-res", type=int, nargs=2, default=[1280, 720])
 args_cli = parser.parse_args()
 
 simulation_app = SimulationApp({"headless": args_cli.headless})
@@ -66,6 +79,7 @@ from pxr import Usd, UsdPhysics, PhysxSchema
 from isaacsim.core.api import World
 from isaacsim.core.prims import SingleRigidPrim
 from isaacsim.core.utils.stage import open_stage, add_reference_to_stage, get_current_stage
+from pxr import Gf, UsdGeom, Vt
 
 # --- ファイル/トピック設定 -------------------------------------------------
 THIS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -133,6 +147,46 @@ def load_dyn_preset(name: str, path: str) -> dict:
     if p is None or p.get("tau") is None:
         raise ValueError(f"プリセット {name} の値がまだ入っていない（{path}）")
     return p
+
+
+class Arrow:
+    """水平の速度ベクトルを表す矢印（USD の円柱＋円錐．どのカメラにも映る）．"""
+
+    def __init__(self, stage, path, color, radius=0.012):
+        self.shaft = UsdGeom.Cylinder.Define(stage, path + "/shaft")
+        self.shaft.CreateRadiusAttr(radius)
+        self.shaft.CreateHeightAttr(1.0)
+        self.shaft.CreateAxisAttr("Z")
+        self.head = UsdGeom.Cone.Define(stage, path + "/head")
+        self.head.CreateRadiusAttr(radius * 3.0)
+        self.head.CreateHeightAttr(1.0)
+        self.head.CreateAxisAttr("Z")
+        self.ops = []
+        for g in (self.shaft, self.head):
+            g.CreateDisplayColorAttr(Vt.Vec3fArray([Gf.Vec3f(*color)]))
+            x = UsdGeom.Xformable(g.GetPrim())
+            x.ClearXformOpOrder()
+            self.ops.append((x.AddTranslateOp(), x.AddOrientOp(), x.AddScaleOp()))
+
+    def set(self, origin, vec_xy, scale):
+        L = float(np.hypot(vec_xy[0], vec_xy[1])) * scale
+        if L < 1e-3:
+            for _, _, sc in self.ops:
+                sc.Set(Gf.Vec3f(1e-4, 1e-4, 1e-4))
+            return
+        d = np.array([vec_xy[0], vec_xy[1], 0.0]) * scale / L          # 単位ベクトル（水平）
+        ax = np.array([-d[1], d[0], 0.0])                              # +Z を d に向ける：軸 z x d で 90 度
+        q = Gf.Quatf(math.cos(math.pi / 4), Gf.Vec3f(*(ax * math.sin(math.pi / 4))))
+        hl = min(0.06, 0.4 * L)                                        # 頭の長さ
+        sl = L - hl
+        o = np.asarray(origin, float)
+        (t1, o1, s1), (t2, o2, s2) = self.ops
+        t1.Set(Gf.Vec3d(*(o + d * sl / 2)))
+        o1.Set(q)
+        s1.Set(Gf.Vec3f(1, 1, sl))
+        t2.Set(Gf.Vec3d(*(o + d * (sl + hl / 2))))
+        o2.Set(q)
+        s2.Set(Gf.Vec3f(1, 1, hl))
 
 
 def yaw_from_quat(w, x, y, z) -> float:
@@ -226,7 +280,36 @@ def main():
     dt_phys = float(world.get_physics_dt())
     vmodel = (VelocityModel(load_dyn_preset(args_cli.dyn_preset, args_cli.dyn_file),
                             dt_phys, seed=args_cli.seed)
-              if args_cli.dyn_preset else None)
+              if args_cli.dyn_preset and not args_cli.dyn_model else None)
+    arx = None
+    if args_cli.dyn_model == "tello_arx":
+        import sys
+        sys.path.insert(0, THIS_DIR)
+        from plant_models import TelloARX
+        arx = TelloARX(args_cli.arx_file or os.path.join(THIS_DIR, "tello_arx_20261202.json"))
+        arx_t, arx_v_body = 0.0, np.zeros(2)
+        print(f"[INFO] velocity model: Tello ARX (na={arx.na}, nb={arx.nb}, m={arx.m}) at 20 Hz, "
+              f"physics dt={dt_phys:.4f}")
+    stage = get_current_stage()
+    arrows = None
+    if not args_cli.no_arrows:
+        arrows = (Arrow(stage, "/World/Viz/ref_vel", (0.1, 0.75, 0.25)),
+                  Arrow(stage, "/World/Viz/act_vel", (0.15, 0.4, 0.95)))
+    rec = None
+    if args_cli.record:
+        from isaacsim.sensors.camera import Camera
+        from isaacsim.core.utils.rotations import euler_angles_to_quat
+        cam_pos, tgt = np.array([0.0, -2.4, 2.9]), np.array([0.0, 0.0, 1.0])
+        f = (tgt - cam_pos) / np.linalg.norm(tgt - cam_pos)
+        q = euler_angles_to_quat(np.array([0.0, -math.asin(f[2]), math.atan2(f[1], f[0])]))
+        cam = Camera(prim_path="/World/RecCam", position=cam_pos, orientation=q,
+                     resolution=tuple(args_cli.record_res))
+        cam.initialize()
+        rec_dir = os.path.splitext(os.path.expanduser(args_cli.record))[0] + "_frames"
+        os.makedirs(rec_dir, exist_ok=True)
+        rec = dict(cam=cam, dir=rec_dir, t0=None, n=0, next=0.0)
+        print(f"[INFO] recording to {rec_dir} once a horizontal command arrives")
+    t_sim = 0.0
     t_wall0 = time.perf_counter()
     n_step = 0
 
@@ -242,7 +325,15 @@ def main():
         wz = n[3] * MAX_WZ
 
         c, s = math.cos(yaw), math.sin(yaw)
-        if vmodel is None:
+        if arx is not None:
+            # 2'') 実機から同定したモデル（機体の軸ごと，入力はスティック）．20 Hz で更新し，間は前の値を保つ
+            while arx_t <= t_sim + 1e-9:
+                arx_v_body = arx.step(n[:2])
+                arx_t += arx.dt
+            vb = arx_v_body * MAX_VXY
+            vel[2] += (cmd_v_body[2] - vel[2]) * SMOOTH
+            world_v = np.array([c * vb[0] - s * vb[1], s * vb[0] + c * vb[1], vel[2]])
+        elif vmodel is None:
             # 2) なめらかに追従（実機の慣性っぽさ）
             vel += (cmd_v_body - vel) * SMOOTH
 
@@ -271,8 +362,38 @@ def main():
         # 6) pose を publish（物理から読んだ実際の姿勢）
         node.publish_pose(pos, quat)
 
+        # 6') 矢印：緑 = 参照速度（指令を世界座標に回したもの），青 = 実際の速度
+        if arrows is not None:
+            ref_w = np.array([c * cmd_v_body[0] - s * cmd_v_body[1], s * cmd_v_body[0] + c * cmd_v_body[1]])
+            o = np.asarray(pos, float) + np.array([0.0, 0.0, 0.07])
+            arrows[0].set(o, ref_w, args_cli.arrow_scale)
+            arrows[1].set(o + np.array([0.0, 0.0, 0.03]), world_v[:2], args_cli.arrow_scale)
+
         world.step(render=True)
         n_step += 1
+        t_sim += dt_phys
+        if rec is not None:
+            if rec["t0"] is None and np.any(np.abs(n[:2]) > 1e-6):
+                rec["t0"] = t_sim
+                rec["wall0"] = time.perf_counter()
+            if rec["t0"] is not None and t_sim - rec["t0"] >= rec["next"]:
+                img = rec["cam"].get_rgba()
+                if img is not None and getattr(img, "size", 0) > 0:
+                    from PIL import Image
+                    Image.fromarray(np.asarray(img)[:, :, :3].astype(np.uint8)).save(
+                        os.path.join(rec["dir"], f"{rec['n']:05d}.png"))
+                    rec["n"] += 1
+                rec["next"] += 1.0 / args_cli.record_fps
+            if rec["t0"] is not None and t_sim - rec["t0"] >= args_cli.record_seconds:
+                rt = args_cli.record_seconds / (time.perf_counter() - rec["wall0"])
+                out = os.path.expanduser(args_cli.record)
+                import subprocess
+                r = subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-framerate",
+                                    str(args_cli.record_fps), "-i", os.path.join(rec["dir"], "%05d.png"),
+                                    "-pix_fmt", "yuv420p", "-vcodec", "libx264", out])
+                print(f"[INFO] recorded {rec['n']} frames, sim/real time ratio {rt:.2f} -> "
+                      + (out if r.returncode == 0 else "ffmpeg failed; frames in " + rec["dir"]))
+                rec = None
         if args_cli.realtime:
             lag = n_step * dt_phys - (time.perf_counter() - t_wall0)
             if lag > 0:
