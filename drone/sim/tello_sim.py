@@ -53,8 +53,12 @@ parser.add_argument("--arrow-scale", type=float, default=4.0, help="矢印の長
 parser.add_argument("--record", default="", help="録画の出力（例 ~/iseita_twin/videos/run.mp4）．空なら録らない")
 parser.add_argument("--record-seconds", type=float, default=15.0,
                     help="録画の長さ [s]（水平の指令が初めて 0 でなくなった時刻から）")
-parser.add_argument("--record-fps", type=float, default=10.0)
-parser.add_argument("--record-res", type=int, nargs=2, default=[640, 360])
+parser.add_argument("--record-fps", type=float, default=15.0)
+parser.add_argument("--record-res", type=int, nargs=2, default=[1280, 720])
+parser.add_argument("--record-follow", type=float, default=7.0,
+                    help="録画カメラを機体の真上この高さ [m] について動かす（0 なら --record-cam に固定）")
+parser.add_argument("--floor-marks", type=float, nargs=2, default=[0.5, 0.85],
+                    help="床に描く四角の半幅と円の半径 [m]（開始位置のまわり．excite_random の box と fence）")
 parser.add_argument("--record-cam", type=float, nargs=6, default=[0.0, -0.01, 14.0, 0.0, 0.0, 1.0],
                     help="録画カメラの位置 x y z と注視点 x y z（既定は真上から見下ろす）")
 args_cli = parser.parse_args()
@@ -307,10 +311,45 @@ def main():
         cam = Camera(prim_path="/World/RecCam", position=cam_pos, orientation=q,
                      resolution=tuple(args_cli.record_res))
         cam.initialize()
-        rec_dir = os.path.splitext(os.path.expanduser(args_cli.record))[0] + "_frames"
-        os.makedirs(rec_dir, exist_ok=True)
-        rec = dict(cam=cam, dir=rec_dir, t0=None, n=0, next=0.0)
-        print(f"[INFO] recording to {rec_dir} once a horizontal command arrives")
+        import shutil
+        import subprocess
+        ff = shutil.which("ffmpeg")
+        if ff is None:
+            try:
+                import imageio_ffmpeg
+                ff = imageio_ffmpeg.get_ffmpeg_exe()
+            except ImportError:
+                ff = "ffmpeg"
+        out = os.path.expanduser(args_cli.record)
+        os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+        W, H = args_cli.record_res
+        # 画像は ffmpeg にそのまま流して並行して動画にする（PNG に書かない．実時間を保つため）
+        proc = subprocess.Popen([ff, "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                                 "-s", f"{W}x{H}", "-r", str(args_cli.record_fps), "-i", "-",
+                                 "-pix_fmt", "yuv420p", "-vcodec", "libx264", "-preset", "veryfast",
+                                 "-crf", "18", out], stdin=subprocess.PIPE)
+        rec = dict(cam=cam, q=q, proc=proc, out=out, t0=None, n=0, next=0.0)
+        # 床の目印：計画の四角（灰）と囲いの円（赤）．開始位置のまわり
+        bx, rf = args_cli.floor_marks
+        z0 = 0.005
+        segs = [((-bx, -bx), (bx, -bx)), ((bx, -bx), (bx, bx)), ((bx, bx), (-bx, bx)), ((-bx, bx), (-bx, -bx))]
+        th = np.linspace(0, 2 * np.pi, 49)
+        segs_c = [((rf * math.cos(a0), rf * math.sin(a0)), (rf * math.cos(a1), rf * math.sin(a1)))
+                  for a0, a1 in zip(th[:-1], th[1:])]
+        for j, (sg, col) in enumerate([(sg, (0.35, 0.35, 0.35)) for sg in segs] +
+                                      [(sg, (0.85, 0.2, 0.2)) for sg in segs_c]):
+            (x0, y0), (x1, y1) = sg
+            cube = UsdGeom.Cube.Define(stage, f"/World/Viz/floor/m{j}")
+            cube.CreateSizeAttr(1.0)
+            cube.CreateDisplayColorAttr(Vt.Vec3fArray([Gf.Vec3f(*col)]))
+            xf = UsdGeom.Xformable(cube.GetPrim())
+            L = math.hypot(x1 - x0, y1 - y0)
+            ang = math.atan2(y1 - y0, x1 - x0)
+            xf.AddTranslateOp().Set(Gf.Vec3d(START_POS[0] + (x0 + x1) / 2, START_POS[1] + (y0 + y1) / 2, z0))
+            xf.AddOrientOp().Set(Gf.Quatf(math.cos(ang / 2), Gf.Vec3f(0, 0, math.sin(ang / 2))))
+            xf.AddScaleOp().Set(Gf.Vec3f(L + 0.01, 0.012, 0.002))
+        print(f"[INFO] recording to {out} ({W}x{H}, {args_cli.record_fps} fps, follow {args_cli.record_follow} m) "
+              "once a horizontal command arrives")
     t_sim = 0.0
     t_wall0 = time.perf_counter()
     n_step = 0
@@ -379,32 +418,24 @@ def main():
                 rec["t0"] = t_sim
                 rec["wall0"] = time.perf_counter()
             if rec["t0"] is not None and t_sim - rec["t0"] >= rec["next"]:
+                if args_cli.record_follow > 0:
+                    p_ = np.asarray(pos, float)
+                    rec["cam"].set_world_pose(position=np.array([p_[0], p_[1] - 0.01, p_[2] + args_cli.record_follow]),
+                                              orientation=euler_angles_to_quat(np.array([0.0, math.pi / 2, 0.0])))
                 img = rec["cam"].get_rgba()
                 if img is not None and getattr(img, "size", 0) > 0:
-                    # 実時間を保つため，ここでは書き出さずメモリに貯める（最後にまとめて PNG にする）
-                    rec.setdefault("frames", []).append(np.asarray(img)[:, :, :3].astype(np.uint8).copy())
-                    rec["n"] += 1
+                    try:
+                        rec["proc"].stdin.write(np.ascontiguousarray(np.asarray(img)[:, :, :3], dtype=np.uint8).tobytes())
+                        rec["n"] += 1
+                    except BrokenPipeError:
+                        print("[WARN] ffmpeg pipe closed")
                 rec["next"] += 1.0 / args_cli.record_fps
             if rec["t0"] is not None and t_sim - rec["t0"] >= args_cli.record_seconds:
                 rt = args_cli.record_seconds / (time.perf_counter() - rec["wall0"])
-                from PIL import Image
-                for i_f, fr in enumerate(rec.get("frames", [])):
-                    Image.fromarray(fr).save(os.path.join(rec["dir"], f"{i_f:05d}.png"))
-                out = os.path.expanduser(args_cli.record)
-                import shutil
-                import subprocess
-                ff = shutil.which("ffmpeg")
-                if ff is None:
-                    try:
-                        import imageio_ffmpeg
-                        ff = imageio_ffmpeg.get_ffmpeg_exe()
-                    except ImportError:
-                        ff = "ffmpeg"
-                r = subprocess.run([ff, "-loglevel", "error", "-y", "-framerate",
-                                    str(args_cli.record_fps), "-i", os.path.join(rec["dir"], "%05d.png"),
-                                    "-pix_fmt", "yuv420p", "-vcodec", "libx264", out])
+                rec["proc"].stdin.close()
+                rc = rec["proc"].wait()
                 print(f"[INFO] recorded {rec['n']} frames, sim/real time ratio {rt:.2f} -> "
-                      + (out if r.returncode == 0 else "ffmpeg failed; frames in " + rec["dir"]))
+                      + (rec["out"] if rc == 0 else "ffmpeg failed"))
                 rec = None
         if args_cli.realtime:
             lag = n_step * dt_phys - (time.perf_counter() - t_wall0)
