@@ -20,7 +20,7 @@
 
     # 別端末: 実機と同じスタックを sim モードで（mocap/tello_driver を起動しない）
     cd ~/research/drone/ros2_ws && source install/setup.bash
-    ros2 launch drone_control multiagent.launch.py sim:=true hold_on_start:=false
+    ros2 launch tello_bringup multiagent.launch.py sim:=true hold_on_start:=false
 """
 
 import argparse

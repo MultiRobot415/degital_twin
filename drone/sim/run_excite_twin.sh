@@ -8,6 +8,9 @@
 #        bash run_excite_twin.sh 30 twin_gentle --gentle
 # Output: ~/iseita_twin/videos/<time>_<label>.mp4, log npz in ~/research/drone/ros2_ws/log/excite_random/
 set +u   # ROS の setup.bash は未定義の変数を参照するので -u にしない
+# このスクリプトが置かれた作業コピーの根（~/research でも ~/research_restructure でも動くように）
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+export DRONE_LOG_ROOT=${DRONE_LOG_ROOT:-$ROOT/drone/ros2_ws/log}
 SEC=${1:-15}
 LABEL=${2:-twin_arx}
 shift $(( $# > 2 ? 2 : $# ))
@@ -20,13 +23,13 @@ source /opt/ros/humble/setup.bash
 
 (
   source "$HOME/env_isaaclab/bin/activate"
-  exec python -u "$HOME/research/drone/sim/tello_sim.py" --headless --realtime --dyn-model tello_arx \
+  exec python -u "$ROOT/drone/sim/tello_sim.py" --headless --realtime --dyn-model tello_arx \
       --record "$OUT" --record-seconds "$SEC" $SIM_EXTRA
 ) > "$HOME/iseita_twin/logs/${STAMP}_sim_${LABEL}.log" 2>&1 &
 SIM=$!
 trap 'kill -INT $SIM 2>/dev/null; sleep 5; kill -9 $SIM 2>/dev/null' EXIT   # exec なので $SIM は Isaac Sim 本体
 
-source "$HOME/research/drone/ros2_ws/install/setup.bash"
+source "$ROOT/drone/ros2_ws/install/setup.bash"
 echo "waiting for /tello/pose from Isaac Sim ..."
 until timeout 3 ros2 topic echo --once /tello/pose >/dev/null 2>&1; do
   kill -0 $SIM 2>/dev/null || { echo "Isaac Sim exited; see ~/iseita_twin/logs/${STAMP}_sim_${LABEL}.log"; exit 1; }
@@ -34,7 +37,7 @@ until timeout 3 ros2 topic echo --once /tello/pose >/dev/null 2>&1; do
 done
 sleep 3
 ( sleep 2; echo; sleep $((SEC + 5)); echo q ) | \
-  ros2 run dist_learn excite_random --duration "$SEC" --label "$LABEL" $EXTRA
+  ros2 run tello_experiments excite_random --duration "$SEC" --label "$LABEL" $EXTRA
 
 echo "waiting for the video ..."
 for _ in $(seq 1 60); do

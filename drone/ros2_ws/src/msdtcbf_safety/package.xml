@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>msdtcbf_safety</name>
+  <version>0.1.0</version>
+  <description>安全フィルタ（機体に依存しない）：ノミナルの指令 /cmd_vel_nom を確率的な離散時間 CBF で安全な /cmd_vel に直す。torch 入りの python で起動する</description>
+  <maintainer email="taisei040428@gmail.com">taisei</maintainer>
+  <license>BSD-3-Clause</license>
+
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>visualization_msgs</exec_depend>
+  <exec_depend>tello_msgs</exec_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

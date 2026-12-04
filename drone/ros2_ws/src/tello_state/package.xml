@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>tello_state</name>
+  <version>0.1.0</version>
+  <description>Tello＋OptiTrack の入口：mocap の剛体を自機の位置（/tello/pose）と障害物に直し，機体の状態（電池・温度）を見張る</description>
+  <maintainer email="taisei040428@gmail.com">taisei</maintainer>
+  <license>BSD-3-Clause</license>
+
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
+  <exec_depend>mocap4r2_msgs</exec_depend>
+  <exec_depend>tello_msgs</exec_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

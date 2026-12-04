@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>tello_bringup</name>
+  <version>0.1.0</version>
+  <description>Tello 実験の起動（launch）と RViz の設定</description>
+  <maintainer email="taisei040428@gmail.com">taisei</maintainer>
+  <license>BSD-3-Clause</license>
+
+  <exec_depend>ros2launch</exec_depend>
+  <exec_depend>rviz2</exec_depend>
+  <exec_depend>tello_driver</exec_depend>
+  <exec_depend>mocap4r2_optitrack_driver</exec_depend>
+  <exec_depend>tello_state</exec_depend>
+  <exec_depend>tello_teleop</exec_depend>
+  <exec_depend>msdtcbf_nominal</exec_depend>
+  <exec_depend>msdtcbf_safety</exec_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

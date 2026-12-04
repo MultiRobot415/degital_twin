@@ -32,7 +32,7 @@ def load_excite_random():
     sys.modules["rclpy.node"].Node = object
     sys.modules["geometry_msgs.msg"].Twist = object
     sys.modules["geometry_msgs.msg"].PoseStamped = object
-    p = os.path.join(HERE, "..", "ros2_ws", "src", "dist_learn", "dist_learn", "excite_random.py")
+    p = os.path.join(HERE, "..", "ros2_ws", "src", "tello_experiments", "tello_experiments", "excite_random.py")
     spec = importlib.util.spec_from_file_location("excite_random", p)
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)

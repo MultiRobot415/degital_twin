@@ -8,6 +8,9 @@
 #      NOM=goal(P control, nominal_goal.py)|gnn(GNN policy h2_base x0.3, nominal_gnn.py)
 # Output: ~/iseita_twin/videos/<time>_<tag>.mp4, node log in ~/iseita_twin/logs/node_<tag>/
 set +u   # ROS の setup.bash は未定義の変数を参照するので -u にしない
+# このスクリプトが置かれた作業コピーの根（~/research でも ~/research_restructure でも動くように）
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+export DRONE_LOG_ROOT=${DRONE_LOG_ROOT:-$ROOT/drone/ros2_ws/log}
 CORR=${1:-strict}
 DBAR=${2:-0.015}
 TAG=${3:-filter_${CORR}}
@@ -21,10 +24,10 @@ LOG=$HOME/iseita_twin/logs
 mkdir -p "$HOME/iseita_twin/videos" "$LOG"
 export ROS_DOMAIN_ID=77 ROS_LOCALHOST_ONLY=1
 source /opt/ros/humble/setup.bash
-source "$HOME/research/drone/ros2_ws/install/setup.bash"
+source "$ROOT/drone/ros2_ws/install/setup.bash"
 PY=$HOME/env_isaaclab/bin/python
 (
-  exec $PY -u "$HOME/research/drone/sim/tello_sim.py" --headless --realtime --dyn-model tello_arx \
+  exec $PY -u "$ROOT/drone/sim/tello_sim.py" --headless --realtime --dyn-model tello_arx \
       --record "$OUT" --record-seconds 22 --floor-marks 0.5 0.85
 ) > "$LOG/${STAMP}_sim_${TAG}.log" 2>&1 &
 SIM=$!
@@ -35,7 +38,7 @@ NOM_TOPIC=/cmd_vel_nom
 if [ "$MODE" = none ]; then
   NOM_TOPIC=/cmd_vel; NODE=
 else
-$PY -u "$HOME/research/drone/ros2_ws/src/dist_learn/dist_learn/shield_filter_node.py" --ros-args \
+$PY -u "$ROOT/drone/ros2_ws/src/msdtcbf_safety/msdtcbf_safety/shield_filter_node.py" --ros-args \
   -p mode:=$MODE -p shield_path:=$HOME/shield_hw/shield_reproduction \
   -p cvae_path:=$HOME/shield_hw/shield_reproduction/models/cvae_rel_dec_L4.pth \
   -p context_len:=4 -p ctx_include_current:=true -p ctx_input:=$CTX \
@@ -46,9 +49,9 @@ NODE=$!
 fi
 sleep 4
 if [ "$NOM" = gnn ]; then
-  GNN_LOG=$LOG/${STAMP}_gnn_${TAG}.npz timeout 24 $PY "$HOME/research/drone/sim/nominal_gnn.py" 1.35 0.02 22 "0.7,0.0,0.15" $(python3 -c "print($VMAX/0.5)") $NOM_TOPIC > "$LOG/${STAMP}_cmd_${TAG}.log" 2>&1
+  GNN_LOG=$LOG/${STAMP}_gnn_${TAG}.npz timeout 24 $PY "$ROOT/drone/ros2_ws/src/msdtcbf_nominal/msdtcbf_nominal/nominal_gnn.py" 1.35 0.02 22 "0.7,0.0,0.15" $(python3 -c "print($VMAX/0.5)") $NOM_TOPIC > "$LOG/${STAMP}_cmd_${TAG}.log" 2>&1
 else
-  timeout 24 $PY "$HOME/research/drone/sim/nominal_goal.py" 1.35 0.02 22 $VMAX > "$LOG/${STAMP}_cmd_${TAG}.log" 2>&1
+  timeout 24 $PY "$ROOT/drone/ros2_ws/src/msdtcbf_nominal/msdtcbf_nominal/nominal_goal.py" 1.35 0.02 22 $VMAX > "$LOG/${STAMP}_cmd_${TAG}.log" 2>&1
 fi
 sleep 2
 [ -n "$NODE" ] && kill -INT $NODE; sleep 3

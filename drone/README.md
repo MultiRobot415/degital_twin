@@ -53,19 +53,23 @@ drone/
 │   └── robots/
 │       ├── tello.urdf            tello_description から生成（テンプレ変数を埋めた版）
 │       └── tello.usd             URDF変換後（剛体・質量・衝突つき）
-└── ros2_ws/src/
-    ├── drone_control/            ROS2 パッケージ（実機/Sim 共通の制御ロジック）
-    │   ├── drone_control/
-    │   │   ├── position_controller.py   自動: /tello/pose → 目標へ /cmd_vel（起動時は現在地ホールド）
-    │   │   ├── keyboard_teleop.py        手動: キー → /cmd_vel（T=離陸 L=着陸 内蔵）
-    │   │   └── pose_bridge.py            実機: /rigid_bodies → /tello/pose（mocap橋渡し）
-    │   ├── launch/bringup.launch.py      Sim: controller + RViz を一括起動
-    │   ├── launch/bringup_real.launch.py 実機インフラ: mocap+bridge+tello_driver+RViz（飛ばない土台）
-    │   └── rviz/tello.rviz               可視化設定
-    ├── mocap4ros2_optitrack/             実機mocapドライバ（NatNet同梱）。/rigid_bodies を出す
-    ├── ros2_shared/                      tello_driver の依存ライブラリ（外部clone）
-    └── tello_ros/                        tello_msgs(型) と tello_driver(実機通訳)。tello_gazebo等は未使用
-        （※ ルートの COLCON_IGNORE は外し、tello_msgs / tello_driver のみビルド）
+├── analysis/                     作図・データ変換（ROS の外．python で直接実行）
+│   └── plot_shield_run.py, plot_cross3.py, plot_replay_compare.py, to_shield_npz.py
+└── ros2_ws/src/                  ROS2 パッケージ（2026-12 に役割ごとに分け直した．restructure ブランチ）
+    │   ── Tello＋OptiTrack 専用（機体を替えたら差し替える）──
+    ├── tello_bringup/            起動：launch/*.launch.py と rviz/tello.rviz
+    ├── tello_state/              入口：pose_bridge（/rigid_bodies → /tello/pose），obstacle_bridge（→ 障害物），link_monitor（電池・温度）
+    ├── tello_teleop/             操縦：keyboard_teleop（速度＋T/L で離着陸），multiagent_teleop（複数機に一斉指示）
+    ├── tello_experiments/        計測：excite_random，step_response，di_excite，replay_experiment，collect_real_rollouts（＋plot_rollouts）
+    │   ── 機体に依存しない（本研究の手法）──
+    ├── msdtcbf_nominal/          ノミナル：position_controller，nominal_goal.py（P 制御），nominal_gnn.py（GNN 方策）→ /cmd_vel_nom
+    ├── msdtcbf_safety/           安全フィルタ：shield_filter_node（/cmd_vel_nom → /cmd_vel），di_filter_node．torch 入りの python で -m 起動
+    │   ── 外部（push できない．変更は ../patches/ に保存）──
+    ├── mocap4ros2_optitrack/     実機 mocap ドライバ（NatNet 同梱）。/rigid_bodies を出す
+    ├── ros2_shared/              tello_driver の依存ライブラリ
+    └── tello_ros/                tello_msgs（型）と tello_driver（実機へ UDP）。tello_gazebo 等は未使用
+
+ログの保存先は環境変数 DRONE_LOG_ROOT（既定 ~/research/drone/ros2_ws/log）．sim/run_*_twin.sh は自分の作業コピーの下に向ける．
 
 drone/tools/
 └── tello_set_station.py    Tello を station(子機)モードにする（研究室APに参加させる）
@@ -83,7 +87,7 @@ python ~/research/drone/sim/convert_tello_urdf.py
 
 # 2) ROS2 パッケージのビルド
 cd ~/research/drone/ros2_ws
-colcon build --packages-select drone_control
+colcon build --packages-select tello_bringup tello_state tello_teleop tello_experiments msdtcbf_nominal msdtcbf_safety
 source install/setup.bash
 ```
 
@@ -103,19 +107,19 @@ python ~/research/drone/sim/tello_sim.py
 **② ROS2 側（制御 + RViz を一括起動）**
 ```bash
 cd ~/research/drone/ros2_ws && source install/setup.bash
-ros2 launch drone_control bringup.launch.py
+ros2 launch tello_bringup bringup.launch.py
 ```
 → RViz の **「2D Goal Pose」** でフィールドをクリックすると、その位置へ Tello が飛ぶ。
 
 引数の例:
 ```bash
-ros2 launch drone_control bringup.launch.py goal_x:=-1.0 goal_y:=1.5 goal_z:=0.8 use_rviz:=false
+ros2 launch tello_bringup bringup.launch.py goal_x:=-1.0 goal_y:=1.5 goal_z:=0.8 use_rviz:=false
 ```
 
 ### 手動操作（②の代わりに、自分の端末で）
 ```bash
 cd ~/research/drone/ros2_ws && source install/setup.bash
-ros2 run drone_control keyboard_teleop      # WSAD=平面 / RF=上下 / QE=旋回 / Space=停止
+ros2 run tello_teleop keyboard_teleop      # WSAD=平面 / RF=上下 / QE=旋回 / Space=停止
 ```
 ※ `position_controller` と `keyboard_teleop` は同時に動かさない（どちらも `/cmd_vel` に書いて競合する）。
 
@@ -146,14 +150,14 @@ ros2 run drone_control keyboard_teleop      # WSAD=平面 / RF=上下 / QE=旋�
     + tello_driver(実機通訳) + RViz
 
 ■ レイヤ2: 動かすもの  ← 使う時だけ ros2 run（どちらか一方だけ）
-    ros2 run drone_control keyboard_teleop       手動（T=離陸 / L=着陸 内蔵）
-    ros2 run drone_control position_controller   自動（目標追従・起動時は現在地ホールド）
+    ros2 run tello_teleop keyboard_teleop       手動（T=離陸 / L=着陸 内蔵）
+    ros2 run msdtcbf_nominal position_controller   自動（目標追従・起動時は現在地ホールド）
 ```
 
 **事前準備（初回のみ）**
 - clone 済み: `mocap4ros2_optitrack`（mocapドライバ）, `tello_ros`(tello_driver/tello_msgs), `ros2_shared`
 - 依存: `sudo apt install ros-humble-mocap4r2-msgs ros-humble-mocap4r2-control ros-humble-mocap4r2-control-msgs ros-humble-camera-calibration-parsers libasio-dev`
-- ビルド: `colcon build`（drone_control / mocap4r2_optitrack_driver / tello_msgs / tello_driver / ros2_shared）
+- ビルド: `colcon build`（tello_* / msdtcbf_* / mocap4r2_optitrack_driver / tello_msgs / tello_driver / ros2_shared）
 - Motive 側: Tello を Rigid Body 登録 → Streaming ON → その剛体の **Streaming ID** を控える（この研究室は ID=1 が機体1, ID=2 が機体2）。
 - mocap driver の `config/mocap4r2_optitrack_driver_params.yaml`：`server_address`(MotivePCのIP=192.168.11.101)/`local_address`(このPC=192.168.11.19)/`connection_type`(この研究室は **Multicast**) を実環境に。
 - **座標系**: この研究室の Motive は **Y-up 配信**なので `convert_y_up:=true`（launchの既定値）。Motiveを Z-up にしてあるなら `false`。
@@ -165,16 +169,16 @@ ros2 run drone_control keyboard_teleop      # WSAD=平面 / RF=上下 / QE=旋�
 source /opt/ros/humble/setup.bash
 cd ~/research/drone/ros2_ws && source install/setup.bash
 #  機体1(ID=1, IP=192.168.11.50)を使う例:
-ros2 launch drone_control bringup_real.launch.py rigid_body_id:=1 drone_ip:=192.168.11.50
+ros2 launch tello_bringup bringup_real.launch.py rigid_body_id:=1 drone_ip:=192.168.11.50
 ```
 → mocap driver の configure→activate は launch が自動。`pose_bridge`→`/tello/pose`、`tello_driver`→`/tello_action`等が立つ。
 （`convert_y_up` は既定 true。機体1=.50/機体2=.51, 剛体ID 1/2 に対応）
 
 **② 動かす（別端末で、どちらか一方）**
 ```bash
-ros2 run drone_control keyboard_teleop      # T=離陸 L=着陸 / WSAD・RF・QE=速度 / Space=停止
+ros2 run tello_teleop keyboard_teleop      # T=離陸 L=着陸 / WSAD・RF・QE=速度 / Space=停止
 #  または
-ros2 run drone_control position_controller  # RVizの2D Goal Poseで目標指定。起動時は現在地ホールド
+ros2 run msdtcbf_nominal position_controller  # RVizの2D Goal Poseで目標指定。起動時は現在地ホールド
 ```
 
 **検証・トラブル時**
