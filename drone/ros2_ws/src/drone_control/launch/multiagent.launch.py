@@ -60,9 +60,11 @@
     slack_max:=0.05           緩めていい上限[m/s]。安全側の歯止め（<0 で無制限）
     u_max:=0.1                フィルタ出力上限[m/s]（実機の安定性優先。上げると姿勢が荒れる）
     use_rviz:=true            共有 RViz を出す
+    sim:=false                true=Isaac Sim 相手（sim/scene_cross3.py を先に起動）。mocap/tello_driver を起動しない
     enable_video:=false       カメラ映像を受けるか。既定 false（交差デモは映像不要）。
                               false だと streamon を送らず h264 デコードエラーが出ない上、
                               3機ぶんの映像UDPが WiFi を食わないので指令の遅延も減る
+    shield_path:=<path>       SHIELD 実装（slack 対応＝wip/slack-qp ブランチ。既定 ~/202605_SHIELD/shield_reproduction）
     python_bin:=<path>        torch入り python（既定 ~/env_isaaclab/bin/python）
 
 ■ 会場と配置
@@ -91,7 +93,7 @@ import launch
 from launch import LaunchDescription
 from launch.actions import (DeclareLaunchArgument, EmitEvent, ExecuteProcess,
                             GroupAction, RegisterEventHandler)
-from launch.conditions import IfCondition
+from launch.conditions import IfCondition, UnlessCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import LifecycleNode, Node, PushRosNamespace
 from launch_ros.event_handlers import OnStateTransition
@@ -106,7 +108,7 @@ def _drone_stack(ns, drone_ip, self_id, other_ids, port_offset,
                  obstacle_radius, robot_radius, u_max, beta, use_refined,
                  python_bin, static_ids, static_radius, flight_height,
                  wall_enable, wall_bounds_sub, wall_arc_radius,
-                 slack_weight, slack_max, enable_video):
+                 slack_weight, slack_max, enable_video, sim, shield_path):
     """1機ぶんのノード群（driver/pose_bridge/obstacle_bridge/shield_filter/controller）を返す。
 
     トピックは /{ns}/... に揃える:
@@ -122,7 +124,8 @@ def _drone_stack(ns, drone_ip, self_id, other_ids, port_offset,
 
     # tello_driver：相対トピックなので namespace push で /{ns}/cmd_vel 等になる。
     # ローカル bind ポートを機体ごとにずらして衝突を防ぐ（drone_port は宛先なので共通でOK）。
-    driver = GroupAction([
+    # sim:=true では Isaac Sim（sim/scene_cross3.py）が /telloN/cmd_vel を直接受けるので起動しない。
+    driver = GroupAction(condition=UnlessCondition(sim), actions=[
         PushRosNamespace(ns),
         Node(
             package="tello_driver",
@@ -199,6 +202,7 @@ def _drone_stack(ns, drone_ip, self_id, other_ids, port_offset,
             "-r", f"/shield/obstacles:=/{ns}/shield/obstacles",
             "-r", f"/shield/trajectory:=/{ns}/shield/trajectory",
             "-p", ["mode:=", mode],
+            "-p", ["shield_path:=", shield_path],
             "-p", f"obstacle_topic:={obs_topic}",
             "-p", ["robot_radius:=", robot_radius],
             "-p", ["u_max:=", u_max],
@@ -262,6 +266,8 @@ def generate_launch_description():
     slack_weight = LaunchConfiguration("slack_weight")
     slack_max = LaunchConfiguration("slack_max")
     enable_video = LaunchConfiguration("enable_video")
+    sim = LaunchConfiguration("sim")
+    shield_path = LaunchConfiguration("shield_path")
     # wall_bounds は配列パラメータなので substitution を連結して [a,b,c,d] を組む
     # （obstacle_ids と同じ手口。LaunchConfiguration は実行時解決なので str() 不可）。
     wall_bounds_sub = [
@@ -336,7 +342,7 @@ def generate_launch_description():
         wall_enable=wall_enable, wall_bounds_sub=wall_bounds_sub,
         wall_arc_radius=wall_arc_radius,
         slack_weight=slack_weight, slack_max=slack_max,
-        enable_video=enable_video,
+        enable_video=enable_video, sim=sim, shield_path=shield_path,
     )
 
     # 機体1：自ID=drone1_id、相手=残り全機(drone2_id, drone3_id)を障害物に。交差ゴールは
@@ -364,6 +370,13 @@ def generate_launch_description():
 
     return LaunchDescription([
         DeclareLaunchArgument("use_rviz", default_value="true"),
+        # true = Isaac Sim（sim/scene_cross3.py）相手に動かす。mocap ドライバと tello_driver を
+        # 起動せず、Sim が出す /rigid_bodies（生Motive座標）と /telloN/cmd_vel でつながる。
+        DeclareLaunchArgument("sim", default_value="false"),
+        # SHIELD 実装の場所（shield_filter_node の既定と同じ）。slack_weight/slack_max は
+        # wip/slack-qp ブランチの実装が要るので、別ブランチを checkout 中ならそこを指す。
+        DeclareLaunchArgument("shield_path",
+                              default_value=os.path.expanduser("~/202605_SHIELD/shield_reproduction")),
         # カメラ映像。交差デモは使わないので既定 false。
         # true に戻すと h264 デコードエラーのログが再び出る（無害だが騒がしい）。
         DeclareLaunchArgument("enable_video", default_value="false"),
@@ -461,9 +474,12 @@ def generate_launch_description():
         DeclareLaunchArgument("drone2_id", default_value="2"),
         DeclareLaunchArgument("drone3_id", default_value="3"),
 
-        mocap_driver,
-        mocap_configure,
-        mocap_activate_on_inactive,
+        # sim:=true では Isaac Sim が /rigid_bodies を代わりに出すので mocap ドライバは起動しない
+        GroupAction(condition=UnlessCondition(sim), actions=[
+            mocap_driver,
+            mocap_configure,
+            mocap_activate_on_inactive,
+        ]),
         rviz,
 
         *stack1,

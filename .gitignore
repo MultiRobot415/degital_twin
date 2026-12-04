@@ -1,0 +1,8 @@
+# Python bytecode
+__pycache__/
+*.pyc
+# colcon logs at the repo root
+/log/
+# one-off real rollout data (kept on disk only)
+/drone/ros2_ws/real_rollouts.npz
+/drone/ros2_ws/real_rollouts_*.png
